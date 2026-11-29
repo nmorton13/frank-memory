@@ -40,7 +40,12 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
   const qp = url.searchParams;
   let r: RegExpMatchArray | null;
 
+  if (p === "/health" && m === "GET") {
+    const h = await vault.healthStatus();
+    return json(h, qp.get("strict") === "1" && !h.ok ? 503 : 200);
+  }
   if (p === "/guide/default" && m === "GET") return json({ content: defaultGuide(env.OWNER_NAME) });
+  if ((r = p.match(/^\/guide\/versions\/(\d+)$/)) && m === "GET") return json(await vault.getGuideVersion(Number(r[1])));
   if (p === "/guide" && m === "GET") return json({ ...(await vault.getOperatingGuide()), history: await vault.guideHistory(), newer_default: await vault.newerDefaultGuide() });
   if (p === "/guide" && m === "PUT") return json(await vault.updateOperatingGuide(String((await body()).content ?? ""), "ui"));
   if (p === "/settings" && m === "GET") return json(await vault.getSettings());
@@ -60,7 +65,11 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
   if (p === "/reindex" && m === "POST") return json(await vault.rebuildIndex({ reembed: qp.get("reembed") === "1" }, "ui"));
   if (p === "/memories" && m === "GET")
     return json(await vault.listMemories(
-      { type: qp.get("type") || undefined, status: qp.get("status") || undefined, batch_id: qp.get("batch_id") || undefined, q: qp.get("q") || undefined, area: qp.get("area") || undefined },
+      {
+        type: qp.get("type") || undefined, status: qp.get("status") || undefined, batch_id: qp.get("batch_id") || undefined,
+        q: qp.get("q") || undefined, area: qp.get("area") || undefined,
+        conflicts: qp.get("conflicts") === "1" || undefined, stale: qp.get("stale") === "1" || undefined,
+      },
       intParam(qp.get("limit"), 100, 1, 500), intParam(qp.get("offset"), 0, 0, 1_000_000)));
   if (p === "/memories" && m === "POST") return json(await vault.remember({ ...(await body()), actor: "ui" }));
   if (p === "/recall" && m === "GET")
@@ -70,6 +79,9 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
     if (m === "PATCH") return json(await vault.updateMemory(r[1], await body(), "ui"));
     if (m === "DELETE") return json(await vault.deleteMemory(r[1], "ui"));
   }
+  if ((r = p.match(/^\/memories\/([\w-]+)\/history$/)) && m === "GET") return json(await vault.getHistory(r[1]));
+  if ((r = p.match(/^\/memories\/([\w-]+)\/touch$/)) && m === "POST") return json(await vault.touchMemory(r[1], "ui"));
+  if ((r = p.match(/^\/memories\/([\w-]+)\/conflict$/)) && m === "POST") return json(await vault.resolveConflict(r[1], String((await body()).action ?? "") as any, "ui"));
   if ((r = p.match(/^\/memories\/([\w-]+)\/(approve|reject|forget)$/)) && m === "POST") {
     if (r[2] === "approve") return json(await vault.approve(r[1], "ui", { supersedeSimilar: qp.get("supersede_similar") === "1" }));
     if (r[2] === "reject") return json(await vault.reject(r[1], "ui"));
@@ -81,6 +93,7 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
   }
   if (p === "/areas" && m === "GET")
     return json({ areas: await vault.listAreas(), removed: await vault.removedAreas(), runs: await vault.areaRuns() });
+  if ((r = p.match(/^\/areas\/([\w-]+)\/summarize$/)) && m === "POST") return json(await vault.refreshAreaSummary(r[1], "ui"));
   if ((r = p.match(/^\/areas\/([\w-]+)\/merge$/)) && m === "POST") return json(await vault.mergeArea(r[1], String((await body()).into ?? ""), "ui"));
   if ((r = p.match(/^\/areas\/([\w-]+)\/unblock$/)) && m === "POST") return json(await vault.unblockArea(r[1], "ui"));
   if ((r = p.match(/^\/areas\/([\w-]+)$/)) && m === "DELETE") return json(await vault.removeArea(r[1], "ui"));
@@ -120,6 +133,7 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
   if (p === "/batches" && m === "GET") return json(await vault.listBatches());
   if ((r = p.match(/^\/batches\/([\w-]+)\/undo$/)) && m === "POST") return json(await vault.undoBatch(r[1], "ui"));
   if (p === "/exclusions" && m === "GET") return json(await vault.listExclusions());
+  if ((r = p.match(/^\/exclusions\/([\w-]+)$/)) && m === "DELETE") return json(await vault.deleteExclusion(r[1], "ui"));
   if (p === "/audit" && m === "GET") return json(await vault.recentAudit(intParam(qp.get("limit"), 50, 1, 500)));
   // Full backup/restore (all state, ids and history), unlike /export which is for reading.
   if (p === "/backup" && m === "GET") {

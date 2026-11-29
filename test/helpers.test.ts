@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  bestMatch, classifySimilarity, contentHash, fillOwner, listIncludes, intParam, looksLikeSecret, meaningTokens, NEAR_DUP_SIM, parseRetentionDays, retentionCutoff,
+  bestMatch, classifySimilarity, cleanAreaSummary, contentHash, fillOwner, isStaleProject, listIncludes, intParam, looksLikeSecret, meaningTokens, NEAR_DUP_SIM, parseRetentionDays, retentionCutoff,
   keywordStrengths, sanitizeFtsQuery, scoreRecallHit, SIMILAR_SIM, slimMemory, splitImportText, unitVector, withTimeout,
   areasNamedIn, chatText, namesNoOne, normalizeArea, parseAreaNames, parseQuality, pickArea, qualityPrompt, repoFromSource, withClient,
 } from "../src/helpers";
@@ -366,5 +366,23 @@ describe("withClient", () => {
     expect(withClient(undefined, "Cursor")).toBe("via Cursor");
     expect(withClient("via Cursor", "Cursor")).toBe("via Cursor");
     expect(withClient("x", undefined)).toBe("x");
+  });
+});
+
+describe("isStaleProject & cleanAreaSummary", () => {
+  it("flags active project memories older than 60 days as stale, and slimMemory exposes stale: true", () => {
+    const now = Date.parse("2026-11-28T00:00:00Z");
+    const oldDate = "2026-09-01T00:00:00Z";
+    const freshDate = "2026-11-15T00:00:00Z";
+    expect(isStaleProject({ type: "project", status: "active", updated_at: oldDate }, now)).toBe(true);
+    expect(isStaleProject({ type: "project", status: "active", updated_at: freshDate }, now)).toBe(false);
+    expect(isStaleProject({ type: "fact", status: "active", updated_at: oldDate }, now)).toBe(false);
+    expect(isStaleProject({ type: "project", status: "superseded", updated_at: oldDate }, now)).toBe(false);
+    expect(slimMemory({ id: "p1", content: "Project X is paused", type: "project", status: "active", updated_at: "2020-01-01T00:00:00Z" })).toMatchObject({ stale: true });
+    expect(slimMemory({ id: "f1", content: "Fact Y", type: "fact", status: "active", updated_at: "2020-01-01T00:00:00Z" })).not.toHaveProperty("stale");
+  });
+
+  it("strips markdown fences from area summaries", () => {
+    expect(cleanAreaSummary("```markdown\n- Bullet one\n- Bullet two\n```")).toBe("- Bullet one\n- Bullet two");
   });
 });

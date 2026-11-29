@@ -1,0 +1,50 @@
+import type { MemoryStatus, MemoryType } from "../helpers";
+
+export const EMBED_MODEL = "@cf/baai/bge-base-en-v1.5";
+export const EMBED_DIMS = 768;
+/** Settings that describe this instance's schedule rather than the vault, so backups leave them out. */
+export const LOCAL_SETTINGS = ["next_cleanup_at"];
+
+export interface Memory {
+  id: string; content: string; type: MemoryType; status: MemoryStatus;
+  supersedes: string | null; source: string | null; content_hash: string;
+  batch_id: string | null; source_date: string | null; confirmed_at: string | null;
+  created_at: string; updated_at: string;
+  /** Set by bulk import when this item closely resembles an existing memory; the pair is reviewed together. */
+  similar_to: string | null; similar_content: string | null; similar_status: string | null;
+  /** The project or area the memory belongs to (null = general); see pickArea. */
+  area: string | null; area_source: string | null; area_hint: string | null;
+}
+export interface RecallHit extends Memory { score: number; matched: ("semantic" | "keyword")[]; similarity?: number; relevance?: number }
+export interface ListFilters { type?: string; status?: string; batch_id?: string; q?: string; area?: string; conflicts?: boolean; stale?: boolean }
+
+export const COLS = "id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, area, area_source, area_hint, " +
+  "(SELECT s.content FROM memories s WHERE s.id = memories.similar_to) AS similar_content, " +
+  "(SELECT s.status FROM memories s WHERE s.id = memories.similar_to) AS similar_status";
+
+/** Vectorize ingestion is async (can take minutes); rows written within this window are also scored locally. */
+export const FRESH_WINDOW_MS = 30 * 60_000;
+/** Most memories one forget-by-phrase call deletes. */
+export const FORGET_PAGE = 50;
+/** Case-insensitive substring match. Not LIKE: Durable Object SQLite caps LIKE patterns at 50 bytes. */
+export const PHRASE_MATCH = "instr(lower(content), lower(?)) > 0";
+export const CLEANUP_EVERY_MS = 24 * 60 * 60_000;
+/** Most queued index jobs one sync pass handles; the alarm picks up the rest. */
+export const INDEX_BATCH = 100;
+/** Retry backoff for failed index jobs: 1, 2, 4 … minutes, capped at an hour. */
+export const indexRetryMs = (attempts: number) => Math.min(60_000 * 2 ** Math.max(attempts - 1, 0), 60 * 60_000);
+/** Background area-labeling jobs per alarm, and attempts before one is given up (the memory stays general). */
+export const AREA_JOB_BATCH = 10, AREA_JOB_MAX_ATTEMPTS = 5;
+/** Background merge checks per alarm, and attempts before one is given up (both memories stay). */
+export const MERGE_JOB_BATCH = 5, MERGE_JOB_MAX_ATTEMPTS = 5, MERGE_MAX_WAIT_MS = 24 * 60 * 60_000;
+/** Memories the owner confirmed, edited or placed in an area are never merged automatically. */
+export const UNTOUCHED = `confirmed_at IS NULL AND coalesce(area_source, '') != 'owner'
+  AND NOT EXISTS (SELECT 1 FROM audit u WHERE u.memory_id = memories.id AND u.action = 'update' AND u.actor = 'ui')`;
+
+export type MergeRow = {
+  id: string; content: string; type: string; area: string | null; source_date: string | null; created_at: string;
+  supersedes: string | null; content_hash: string; embedded_hash: string | null; embedding: ArrayBuffer | null;
+};
+
+export const now = () => new Date().toISOString();
+export const newId = (p = "mem") => `${p}_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;

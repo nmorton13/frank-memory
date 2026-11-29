@@ -1326,3 +1326,118 @@ describe("v11 migration: repeated (via App) suffixes", () => {
     expect(await h.vault.getMemory(b.id as string)).toMatchObject({ source: "Hermes memory (via Hermes Agent) (via Claude Code)" });
   });
 });
+
+describe("living area summaries", () => {
+  it("generates a summary in the background for large areas, returns it on over-budget recall, and preserves it in backup/restore", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    h.state.summary = () => "- Router runs pfSense on VLAN 10\n- Wi-Fi uses UniFi APs";
+    // Create 22 memories in home-network so it exceeds AREA_ALL_MAX_MEMORIES (20).
+    for (let i = 0; i < 22; i++) {
+      await h.vault.remember({ content: `Home network detail #${i}: VLAN ${i + 10} routes switch traffic on subnet 10.0.${i}.0/24.`, type: "fact", source: "cursor: repo home-network", actor: "ui" });
+    }
+    // Drain area_jobs if any, then run alarm to generate the summary.
+    await h.vault.alarm();
+    const areas = await h.vault.listAreas();
+    const hn = areas.find((a) => a.name === "home-network");
+    expect(hn?.summary).toContain("Router runs pfSense");
+    expect(hn?.summary_dirty).toBe(false);
+
+    // Over-budget recall returns area_summary alongside search hits.
+    const r = await h.vault.recall({ query: "VLAN switch traffic", area: "home-network", complete: true }) as {
+      complete?: string[]; area_summary?: { area: string; summary: string; updated_at: string | null };
+    };
+    expect(r.complete).not.toContain("home-network");
+    expect(r.area_summary).toMatchObject({ area: "home-network", summary: "- Router runs pfSense on VLAN 10\n- Wi-Fi uses UniFi APs" });
+
+    // On-demand refresh updates the summary.
+    h.state.summary = () => "- Updated network summary";
+    const ref = await h.vault.refreshAreaSummary("home-network");
+    expect(ref).toMatchObject({ ok: true, summary: "- Updated network summary" });
+
+    // Backup & restore preserves the summary.
+    const bak = await h.vault.backup();
+    const h2 = createVault();
+    expect(await h2.vault.restore(bak)).toMatchObject({ ok: true });
+    expect((await h2.vault.listAreas()).find((a) => a.name === "home-network")?.summary).toBe("- Updated network summary");
+  });
+});
+
+describe("stale project memories, conflict resolution, history chain, and exclusion removal", () => {
+  it("lists stale project memories and touchMemory marks them current without re-embedding", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const p = await h.vault.remember({ content: "Project Apollo is in beta testing.", type: "project", actor: "ui" });
+    const f = await h.vault.remember({ content: "Sam drinks pour-over coffee.", type: "fact", actor: "ui" });
+    const oldTs = "2024-01-01T00:00:00.000Z";
+    h.db.prepare(`UPDATE memories SET updated_at = ? WHERE id IN (?, ?)`).run(oldTs, p.id, f.id);
+
+    expect((await h.vault.listMemories({ stale: true })).memories.map((m) => m.id)).toEqual([p.id]);
+    expect((await h.vault.getSettings()).stale_projects).toBe(1);
+
+    const aiBefore = h.state.aiCalls;
+    expect(await h.vault.touchMemory(p.id as string)).toMatchObject({ ok: true });
+    expect(h.state.aiCalls).toBe(aiBefore);
+    expect((await h.vault.listMemories({ stale: true })).memories).toHaveLength(0);
+    expect((await h.vault.getSettings()).stale_projects).toBe(0);
+  });
+
+  it("resolves active conflicts via keep_this, keep_other, and dismiss", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const a = await h.vault.remember({ content: "ISP speed is 1 Gbps.", type: "fact", actor: "ui" });
+    const b = await h.vault.remember({ content: "ISP speed is 2 Gbps.", type: "fact", actor: "ui" });
+    h.db.prepare(`UPDATE memories SET similar_to = ? WHERE id = ?`).run(a.id, b.id);
+
+    expect((await h.vault.listMemories({ conflicts: true })).memories.map((m) => m.id)).toEqual([b.id]);
+    expect((await h.vault.getSettings()).conflicts).toBe(1);
+
+    // Dismiss clears the flag without superseding either.
+    expect(await h.vault.resolveConflict(b.id as string, "dismiss")).toMatchObject({ ok: true, action: "dismiss" });
+    expect((await h.vault.listMemories({ conflicts: true })).memories).toHaveLength(0);
+
+    // Re-flag and keep_this: supersedes a.
+    h.db.prepare(`UPDATE memories SET similar_to = ? WHERE id = ?`).run(a.id, b.id);
+    expect(await h.vault.resolveConflict(b.id as string, "keep_this")).toMatchObject({ ok: true, kept: b.id, superseded: a.id });
+    expect((await h.vault.getMemory(a.id as string))?.status).toBe("superseded");
+    expect((await h.vault.getMemory(b.id as string))?.status).toBe("active");
+
+    // Create another conflict and keep_other: supersedes the newer one.
+    const c = await h.vault.remember({ content: "ISP speed is 500 Mbps.", type: "fact", actor: "ui" });
+    h.db.prepare(`UPDATE memories SET similar_to = ? WHERE id = ?`).run(b.id, c.id);
+    expect(await h.vault.resolveConflict(c.id as string, "keep_other")).toMatchObject({ ok: true, kept: b.id, superseded: c.id });
+    expect((await h.vault.getMemory(c.id as string))?.status).toBe("superseded");
+  });
+
+  it("walks replacement chains in getHistory and allows deleting exclusions", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const v1 = await h.vault.remember({ content: "App uses SQLite v1.", type: "decision", actor: "ui" });
+    const v2 = await h.vault.remember({ content: "App uses SQLite v2.", type: "decision", supersedes: v1.id as string, actor: "ui" });
+    const v3 = await h.vault.remember({ content: "App uses SQLite v3.", type: "decision", supersedes: v2.id as string, actor: "ui" });
+
+    const hist = await h.vault.getHistory(v2.id as string);
+    expect(hist.ok).toBe(true);
+    expect((hist as { chain: { id: string }[] }).chain.map((m) => m.id)).toEqual([v1.id, v2.id, v3.id]);
+
+    // Forget + delete exclusion allows re-saving.
+    const f = await h.vault.remember({ content: "Temporary secret-free test fact.", type: "fact", actor: "ui" });
+    await h.vault.forget({ id: f.id as string, actor: "ui" });
+    const excls = await h.vault.listExclusions() as { id: string }[];
+    expect(excls).toHaveLength(1);
+    expect(await h.vault.remember({ content: "Temporary secret-free test fact.", type: "fact", actor: "ui" })).toMatchObject({ ok: false });
+
+    expect(await h.vault.deleteExclusion(excls[0].id)).toMatchObject({ ok: true });
+    expect(await h.vault.remember({ content: "Temporary secret-free test fact.", type: "fact", actor: "ui" })).toMatchObject({ ok: true });
+  });
+
+  it("area-scoped second search pass finds in-area keyword matches even when >20 other memories match globally", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    h.state.aiDown = true; // keyword-only mode
+    for (let i = 0; i < 25; i++) {
+      await h.vault.remember({ content: `Deploy pipeline deploy deploy check #${i} in other repo.`, type: "note", source: "cursor: repo other-app", actor: "ui" });
+    }
+    for (let i = 0; i < 3; i++) {
+      await h.vault.remember({ content: `Frank memory item ${i} about workers.`, type: "note", source: "cursor: repo frank-memory", actor: "ui" });
+    }
+    const target = await h.vault.remember({ content: "Frank memory deploy uses wrangler.", type: "note", source: "cursor: repo frank-memory", actor: "ui" });
+    const r = await h.vault.recall({ query: "deploy", area: "frank-memory" });
+    expect(r.results.some((m) => m.id === target.id)).toBe(true);
+  });
+});

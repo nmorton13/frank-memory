@@ -112,3 +112,59 @@ describe("newer default guide notice", () => {
     expect(await guideText(w, app.access)).not.toContain("Newer default guide available");
   });
 });
+
+describe("MCP resources, get_history tool, and new dashboard APIs", () => {
+  const mcpRpc = async (w: ReturnType<typeof createWorker>, access: string, method: string, params: Record<string, unknown> = {}) => {
+    const r = await w.call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${access}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    const text = await r.text();
+    const jsonLine = text.split("\n").find((l) => l.startsWith("data: "))?.slice(6) ?? text;
+    return { status: r.status, body: JSON.parse(jsonLine) };
+  };
+
+  it("exposes memory://guide and memory://areas resources and get_history tool", async () => {
+    const w = createWorker();
+    const app = await w.connect("Test App");
+
+    const listed = await mcpRpc(w, app.access, "resources/list");
+    expect(listed.status).toBe(200);
+    expect(listed.body.result.resources.map((r: { uri: string }) => r.uri)).toEqual(expect.arrayContaining(["memory://guide", "memory://areas"]));
+
+    const guideRes = await mcpRpc(w, app.access, "resources/read", { uri: "memory://guide" });
+    expect(guideRes.body.result.contents[0].text).toContain("Operating Guide v1");
+
+    const areasRes = await mcpRpc(w, app.access, "resources/read", { uri: "memory://areas" });
+    expect(JSON.parse(areasRes.body.result.contents[0].text)).toEqual([]);
+
+    // Create a replacement chain and inspect via get_history tool + /api/memories/:id/history.
+    await w.api("/settings", "PUT", { approval_mode: "auto" });
+    const a = await (await w.api("/memories", "POST", { content: "Sam uses Node 20.", type: "fact" })).json() as { id: string };
+    const b = await (await w.api("/memories", "POST", { content: "Sam uses Node 22.", type: "fact", supersedes: a.id })).json() as { id: string };
+
+    const histTool = await mcpRpc(w, app.access, "tools/call", { name: "get_history", arguments: { id: b.id } });
+    const parsed = JSON.parse(histTool.body.result.content[0].text) as { ok: boolean; chain: { id: string }[] };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.chain.map((m) => m.id)).toEqual([a.id, b.id]);
+
+    const histApi = await (await w.api(`/memories/${b.id}/history`)).json() as { chain: { id: string }[] };
+    expect(histApi.chain.map((m) => m.id)).toEqual([a.id, b.id]);
+
+    // Guide version endpoint works.
+    const gv = await (await w.api("/guide/versions/1")).json();
+    expect(gv).toMatchObject({ ok: true, version: 1 });
+
+    // Authenticated /api/health reports counts, queues, and strict=1 status.
+    const h1 = await w.api("/health");
+    expect(h1.status).toBe(200);
+    expect(await h1.json()).toMatchObject({ ok: true, conflicts: 0, stale_projects: 0, index: { failing: 0 } });
+
+    // Simulate a failing index job: /api/health?strict=1 returns 503.
+    w.h.db.prepare(`INSERT INTO index_jobs(memory_id, seq, reembed, attempts, next_at, last_error) VALUES ('mem_bad', 1, 0, 2, ?, 'boom')`).run(new Date().toISOString());
+    const h2 = await w.api("/health?strict=1");
+    expect(h2.status).toBe(503);
+    expect(await h2.json()).toMatchObject({ ok: false, index: { failing: 1, last_error: "boom" } });
+  });
+});

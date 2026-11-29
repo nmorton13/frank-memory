@@ -1,0 +1,122 @@
+// Durable Object SQLite schema and idempotent v1..v12 migrations.
+import type { Env } from "../env";
+import { defaultGuide } from "../guide";
+import { collapseVia } from "../helpers";
+import { now } from "./types";
+
+export interface MigrationHooks {
+  relabelAreas: (run: string) => void;
+  clearArea: (id: string) => void;
+}
+
+export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS memories (
+      id TEXT PRIMARY KEY,
+      content TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT 'note' CHECK (type IN ('fact','preference','decision','task','note','project')),
+      status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('active','proposed','superseded','rejected')),
+      supersedes TEXT, source TEXT, content_hash TEXT NOT NULL, batch_id TEXT,
+      source_date TEXT, confirmed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_mem_upd ON memories(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_mem_hash ON memories(content_hash);
+    CREATE INDEX IF NOT EXISTS idx_mem_status ON memories(status, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_mem_batch ON memories(batch_id);
+    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, content='memories', content_rowid='rowid');
+    CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+      INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+    END;
+    CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+      INSERT INTO memories_fts(memories_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+    END;
+    CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content ON memories BEGIN
+      INSERT INTO memories_fts(memories_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+      INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+    END;
+    CREATE TABLE IF NOT EXISTS operating_guide (id INTEGER PRIMARY KEY CHECK (id = 1), content TEXT NOT NULL, version INTEGER NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS guide_history (id INTEGER PRIMARY KEY AUTOINCREMENT, version INTEGER NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL, actor TEXT);
+    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS exclusions (id TEXT PRIMARY KEY, pattern_hash TEXT NOT NULL, description TEXT, created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_excl_hash ON exclusions(pattern_hash);
+    CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, source TEXT, added INTEGER NOT NULL, created_at TEXT NOT NULL, undone_at TEXT);
+    CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, memory_id TEXT, actor TEXT, details TEXT, timestamp TEXT NOT NULL);
+  `);
+  // v2: keep a copy of each embedding so freshly written rows are searchable before Vectorize ingests them.
+  const cols = sql.exec(`PRAGMA table_info(memories)`).toArray().map((r) => r.name);
+  if (!cols.includes("embedding")) sql.exec(`ALTER TABLE memories ADD COLUMN embedding BLOB`);
+  // v3: near-duplicate link from bulk import.
+  if (!cols.includes("similar_to")) sql.exec(`ALTER TABLE memories ADD COLUMN similar_to TEXT`);
+  // v4: durable search-index sync.
+  sql.exec(`CREATE TABLE IF NOT EXISTS index_jobs (memory_id TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 1,
+    reembed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_next ON index_jobs(next_at)`);
+  // v5: revoked OAuth grants (strongly consistent).
+  sql.exec(`CREATE TABLE IF NOT EXISTS revoked_grants (grant_id TEXT PRIMARY KEY, client_id TEXT, revoked_at TEXT NOT NULL)`);
+  // v6: areas + background labeling queue.
+  sql.exec(`CREATE TABLE IF NOT EXISTS areas (name TEXT PRIMARY KEY, aliases TEXT NOT NULL DEFAULT '[]',
+    description TEXT NOT NULL DEFAULT '', embedding BLOB, created_by TEXT NOT NULL, created_at TEXT NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS area_jobs (memory_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT)`);
+  const addAreas = !cols.includes("area");
+  if (addAreas) {
+    sql.exec(`ALTER TABLE memories ADD COLUMN area TEXT`);
+    sql.exec(`ALTER TABLE memories ADD COLUMN area_source TEXT`);
+    sql.exec(`ALTER TABLE memories ADD COLUMN area_hint TEXT`);
+  }
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_mem_area ON memories(area, status)`);
+  // v7 + v9: area terms in FTS + porter stemming.
+  if (!cols.includes("area_terms")) sql.exec(`ALTER TABLE memories ADD COLUMN area_terms TEXT`);
+  const ftsSql = String(sql.exec(`SELECT sql FROM sqlite_master WHERE name = 'memories_fts'`).one().sql);
+  if (!ftsSql.includes("area_terms") || !ftsSql.includes("porter")) {
+    sql.exec(`DROP TRIGGER IF EXISTS memories_ai; DROP TRIGGER IF EXISTS memories_ad; DROP TRIGGER IF EXISTS memories_au; DROP TABLE memories_fts;
+      CREATE VIRTUAL TABLE memories_fts USING fts5(content, area_terms, content='memories', content_rowid='rowid', tokenize='porter unicode61');
+      CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, content, area_terms) VALUES (new.rowid, new.content, new.area_terms);
+      END;
+      CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content, area_terms) VALUES ('delete', old.rowid, old.content, old.area_terms);
+      END;
+      CREATE TRIGGER memories_au AFTER UPDATE OF content, area_terms ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content, area_terms) VALUES ('delete', old.rowid, old.content, old.area_terms);
+        INSERT INTO memories_fts(rowid, content, area_terms) VALUES (new.rowid, new.content, new.area_terms);
+      END;
+      INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');`);
+  }
+  if (!cols.includes("embedded_hash")) {
+    sql.exec(`ALTER TABLE memories ADD COLUMN embedded_hash TEXT`);
+    sql.exec(`UPDATE memories SET embedded_hash = content_hash WHERE embedding IS NOT NULL`);
+    sql.exec(`INSERT OR IGNORE INTO index_jobs(memory_id, next_at)
+      SELECT id, ? FROM memories WHERE embedding IS NULL AND status != 'rejected'`, now());
+  }
+  const t = now();
+  sql.exec(`INSERT OR IGNORE INTO settings(key, value) VALUES ('approval_mode', 'review')`);
+  if (sql.exec(`SELECT 1 FROM operating_guide WHERE id = 1`).toArray().length === 0) {
+    const guide = defaultGuide(env.OWNER_NAME);
+    sql.exec(`INSERT INTO operating_guide(id, content, version, updated_at) VALUES (1, ?, 1, ?)`, guide, t);
+    sql.exec(`INSERT INTO guide_history(version, content, updated_at, actor) VALUES (1, ?, ?, 'system')`, guide, t);
+  }
+  // v10: background repeat-merging queue.
+  sql.exec(`CREATE TABLE IF NOT EXISTS merge_jobs (memory_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS merge_checked (pair TEXT PRIMARY KEY, checked_at TEXT NOT NULL)`);
+  // v11: collapse repeated "(via App)" suffixes.
+  for (const r of sql.exec(`SELECT id, source FROM memories WHERE source LIKE '%(via %(via %'`).toArray()) {
+    const fixed = collapseVia(r.source as string);
+    if (fixed !== r.source) sql.exec(`UPDATE memories SET source = ? WHERE id = ?`, fixed, r.id);
+  }
+  // v12: living area summaries.
+  const areaCols = sql.exec(`PRAGMA table_info(areas)`).toArray().map((r) => r.name);
+  if (!areaCols.includes("summary")) {
+    sql.exec(`ALTER TABLE areas ADD COLUMN summary TEXT`);
+    sql.exec(`ALTER TABLE areas ADD COLUMN summary_updated_at TEXT`);
+    sql.exec(`ALTER TABLE areas ADD COLUMN summary_dirty INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (addAreas) hooks.relabelAreas("backfill");
+  // v8: labels from an area named in the text are no longer a rule; those memories go to the model instead.
+  const named = sql.exec(`SELECT id FROM memories WHERE area_source = 'content'`).toArray();
+  if (named.length) {
+    for (const r of named) hooks.clearArea(r.id as string);
+    hooks.relabelAreas("relabel-named");
+  }
+}

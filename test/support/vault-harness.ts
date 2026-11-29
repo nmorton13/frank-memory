@@ -90,6 +90,9 @@ export function createVault(opts: { approvalMode?: "review" | "auto"; db?: Datab
     /** Answers of the write-time quality check, by prompt. Keeps everything by default. */
     quality: (_prompt: string): string => "VERDICT: keep\nREASON: Worth keeping.",
     qualityDown: false, qualityCalls: 0,
+    /** Answers of the area summary model, by prompt. */
+    summary: (prompt: string): string => `- Summary for ${prompt.match(/area "([^"]+)"/)?.[1] ?? "area"}`,
+    summaryCalls: 0,
     chatDown: false, chatCalls: 0, prompts: [] as string[],
   };
 
@@ -105,6 +108,13 @@ export function createVault(opts: { approvalMode?: "review" | "auto"; db?: Datab
         state.qualityCalls++;
         if (state.qualityDown) throw new Error("AI unavailable");
         return { response: state.quality(input.messages[0].content) };
+      }
+      if (input.messages?.[0].content.startsWith("Summarize the active memories")) {
+        state.summaryCalls++;
+        if (state.chatDown) throw new Error("AI unavailable");
+        const prompt = input.messages[0].content;
+        state.prompts.push(prompt);
+        return { response: state.summary(prompt) };
       }
       if (input.messages && model === MERGE_MODEL) {
         state.chatCalls++;
