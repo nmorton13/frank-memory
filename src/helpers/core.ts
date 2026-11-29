@@ -1,7 +1,7 @@
 // Core pure helpers: types, hashing, import parsing, secrets, timeouts, slimming, staleness, owner/client tags.
 
 // No "task" type: to-dos and open loops belong in the agent's own tools or a work log, not durable memory.
-export const MEMORY_TYPES = ["fact", "preference", "decision", "note", "project"] as const;
+export const MEMORY_TYPES = ["fact", "preference", "avoid", "decision", "note", "project"] as const;
 export const MEMORY_STATUSES = ["active", "proposed", "superseded", "rejected"] as const;
 export type MemoryType = (typeof MEMORY_TYPES)[number];
 export type MemoryStatus = (typeof MEMORY_STATUSES)[number];
@@ -92,7 +92,7 @@ export const isMemoryStatus = (t: unknown): t is MemoryStatus =>
   typeof t === "string" && (MEMORY_STATUSES as readonly string[]).includes(t);
 
 /** Order memory types are grouped in when whole areas are returned (and in the Markdown export). */
-export const TYPE_ORDER = ["fact", "preference", "decision", "project", "note"];
+export const TYPE_ORDER = ["fact", "preference", "avoid", "decision", "project", "note"];
 
 /** A source with each run of the same " (via App)" suffix cut to one: "x (via Cursor) (via Cursor)" -> "x (via Cursor)". */
 export function collapseVia(source: string): string {
@@ -198,10 +198,21 @@ export function fillOwner(text: string, ownerName?: string): string {
 /** Active project-state memories untouched for this many days are flagged as stale so agents/owner can verify them. */
 export const PROJECT_STALE_DAYS = 60;
 
-export function isStaleProject(m: { type: string; status: string; updated_at?: string }, nowMs = Date.now()): boolean {
-  if (m.type !== "project" || m.status !== "active" || !m.updated_at) return false;
+export function isStaleProject(
+  m: { type: string; status: string; updated_at?: string; evergreen?: number | boolean | null },
+  nowMs = Date.now(),
+  staleDays = PROJECT_STALE_DAYS,
+): boolean {
+  if (staleDays <= 0 || m.evergreen || m.type !== "project" || m.status !== "active" || !m.updated_at) return false;
   const ts = Date.parse(m.updated_at);
-  return Number.isFinite(ts) && nowMs - ts > PROJECT_STALE_DAYS * 86_400_000;
+  return Number.isFinite(ts) && nowMs - ts > staleDays * 86_400_000;
+}
+
+/** Asymmetric "trauma" check: harmful marks weigh 4x heavier than helpful marks. */
+export function isFlaggedHarmful(m: { helpful_count?: number | null; harmful_count?: number | null }): boolean {
+  const harmful = Number(m.harmful_count ?? 0);
+  const helpful = Number(m.helpful_count ?? 0);
+  return harmful > 0 && harmful * 4 > helpful;
 }
 
 /**
@@ -213,7 +224,8 @@ export function slimMemory(m: {
   id: string; content: string; type: string; status: string; source?: string | null; source_date?: string | null;
   confirmed_at?: string | null; updated_at?: string; supersedes?: string | null; similar_to?: string | null; batch_id?: string | null;
   similar_status?: string | null; score?: number; area?: string | null;
-}): Record<string, unknown> {
+  evergreen?: number | boolean | null; helpful_count?: number | null; harmful_count?: number | null; flagged_reason?: string | null;
+}, opts?: { staleDays?: number }): Record<string, unknown> {
   const day = (s?: string | null) => (s ? s.slice(0, 10) : undefined);
   const out: Record<string, unknown> = { id: m.id, type: m.type, status: m.status, content: m.content };
   if (m.area) out.area = m.area;
@@ -222,7 +234,11 @@ export function slimMemory(m: {
   if (m.confirmed_at) out.confirmed = day(m.confirmed_at);
   if (m.batch_id) out.imported = true;
   if (m.updated_at) out.updated = day(m.updated_at);
-  if (isStaleProject(m)) out.stale = true;
+  if (isStaleProject(m, Date.now(), opts?.staleDays ?? PROJECT_STALE_DAYS)) out.stale = true;
+  if (isFlaggedHarmful(m)) {
+    out.flagged = true;
+    if (m.flagged_reason) out.flagged_reason = m.flagged_reason;
+  }
   if (m.supersedes) out.supersedes = m.supersedes;
   if (m.similar_to && m.status === "proposed") out.review_with = m.similar_to;
   // Auto mode stores possible conflicts as active; flag them while the other memory is still active too.

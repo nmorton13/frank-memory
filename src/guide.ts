@@ -20,13 +20,15 @@ frank-memory is {owner's} self-hosted, durable memory vault, shared across every
 - Recall **once per topic**. Recall again only when the topic changes, new evidence appears, the state is time-sensitive, or {owner} asks.
 - Don't recall for public/general questions, or for facts already in the repo or files you're working in.
 - \`recall\` excludes superseded and rejected items by default. Treat \`proposed\` items as unconfirmed context; mention them as such when relevant.
-- Large areas may return an \`area_summary\` (a background summary of the area's active memories) alongside search hits. Active \`project\` memories untouched for 60+ days carry \`stale: true\`: verify them before relying on them, and supersede them if {owner} shares newer state.
+- Large areas may return an \`area_summary\` (a background summary of the area's active memories) alongside search hits. Active \`project\` memories untouched past the stale window carry \`stale: true\`: verify them before relying on them, and supersede them if {owner} shares newer state.
+- Memories carrying \`flagged: true\` were reported outdated or misleading; verify before relying on them. If a recalled memory turns out wrong, outdated, or misleading and you don't know the replacement fact yet, call \`report_outcome(id, "harmful", reason)\` so {owner} can review it (if you do know the updated fact, supersede it with \`remember\` instead). Optionally call \`report_outcome(id, "helpful")\` when a memory is especially useful.
 - If recall finds nothing, try \`list_memories\` with a type filter before you conclude something is absent or create a duplicate.
 
 ## 4. What to save
 Save, at natural checkpoints:
 - Durable **facts** about {owner}, their setup, people, and systems (\`fact\`).
 - **Preferences** and working style (\`preference\`). Include why {owner} wants it and when it applies, so it isn't applied too broadly or too narrowly.
+- **Anti-patterns / traps** (\`avoid\`): recurring mistakes, pitfalls, or "never do X here, do Y instead" rules worth surfacing even when an area is large.
 - **Decisions and their reasons** ("Chose X over Y because Z") (\`decision\`).
 - **Corrections**: when {owner} corrects you, save the corrected version (with the reason, if given) and supersede the wrong one.
 - **Project state**: goals, status, owners, key links, what's next (\`project\`).
@@ -40,7 +42,7 @@ Save, at natural checkpoints:
 ## 5. How to write a memory
 - **One independently updatable fact per memory.** Split compound statements.
 - **Standalone wording**: it should make sense with no chat context. Name the subject ("{Owner} prefers…", "Project frank-memory uses…"), not a pronoun or "this".
-- Choose the right **type**: fact | preference | decision | note | project.
+- Choose the right **type**: fact | preference | avoid | decision | note | project.
 - **Use real dates.** Rewrite relative dates ("next week", "yesterday", "Thursday") as dates ("the week of 2026-10-19"), so the memory still makes sense later.
 - Set \`source\` (for example "claude-desktop chat", "cursor: repo X") and \`source_date\` (when the fact was stated or decided, if known).
 - **Recall before writing.** If an existing memory covers it, **supersede** it (pass \`supersedes\` = old id) instead of adding a near-duplicate. Superseded items are kept as history and are not deleted.

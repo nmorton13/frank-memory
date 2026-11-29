@@ -95,8 +95,14 @@
     </section>
 
     <section>
+      <h2>Flagged by agents <span id="fcount" class="pill st-rejected">0</span></h2>
+      <p class="meta" style="margin-top:0">Memories an agent reported as outdated, wrong, or misleading. Dismiss if still valid, edit to fix, or delete/reject.</p>
+      <div id="flagged" class="muted">Loading…</div>
+    </section>
+
+    <section>
       <h2>Stale project memories <span id="scount" class="pill st-stale">0</span></h2>
-      <p class="meta" style="margin-top:0">Active <code>project</code> memories untouched for 60+ days. Confirm they are still current, edit them, or delete outdated state.</p>
+      <p class="meta" style="margin-top:0">Non-evergreen active <code>project</code> memories untouched for <span id="staledays-label">60</span>+ days. Confirm they are still current, mark evergreen so they never expire, edit, or delete outdated state.</p>
       <div id="stale" class="muted">Loading…</div>
     </section>
   </div>
@@ -190,12 +196,19 @@
     </section>
 
     <section>
-      <h2>History &amp; Search Index</h2>
-      <p class="meta" style="margin-top:0">A daily cleanup removes old history. Active and pending memories are never removed. Use 0 to keep forever.</p>
+      <h2>Vault Health (Doctor) <span id="docbadge" class="pill">…</span><span style="flex:1"></span><button class="sm" onclick="loadDoctor()">Refresh</button></h2>
+      <p class="meta" style="margin-top:0">Checks background queues, embedding drift, stale area summaries, and Inbox debt.</p>
+      <div id="doctor" class="muted">Loading…</div>
+    </section>
+
+    <section>
+      <h2>History, Staleness &amp; Search Index</h2>
+      <p class="meta" style="margin-top:0">A daily cleanup removes old history. Active and pending memories are never removed. Use 0 to keep forever / disable staleness.</p>
       <div class="row">
         <label>Replaced memories <input id="r_superseded_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Rejected <input id="r_rejected_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Activity log <input id="r_audit_days" type="number" min="0" max="3650" style="width:6em"> days</label>
+        <label>Project staleness <input id="r_project_stale_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <button class="p" onclick="saveRetention()">Save</button><button onclick="cleanupNow()">Clean up now</button>
       </div>
       <div id="lastclean" class="meta" style="margin-top:.4rem"></div>
@@ -218,7 +231,8 @@
 </main>
 <div id="toast" class="toast"></div>
 <script>
-const TYPES = ["fact","preference","decision","note","project"];
+const TYPES = ["fact","preference","avoid","decision","note","project"];
+let projectStaleDays = 60;
 const PAGE_SIZE = 50;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -243,11 +257,14 @@ function showTab(name) {
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   if (name === "activity") loadAudit();
   if (name === "import") { loadBatches(); loadExclusions(); }
-  if (name === "settings") { loadApps(); loadGuide(); }
+  if (name === "settings") { loadApps(); loadDoctor(); loadGuide(); }
 }
 
 function isStale(m) {
-  return m.type === "project" && m.status === "active" && m.updated_at && (Date.now() - Date.parse(m.updated_at)) > 60 * 86400000;
+  return projectStaleDays > 0 && !m.evergreen && m.type === "project" && m.status === "active" && m.updated_at && (Date.now() - Date.parse(m.updated_at)) > projectStaleDays * 86400000;
+}
+function isFlagged(m) {
+  return Number(m.harmful_count || 0) > 0 && Number(m.harmful_count || 0) * 4 > Number(m.helpful_count || 0);
 }
 
 function memHtml(m, mode) {
@@ -255,9 +272,11 @@ function memHtml(m, mode) {
     "added " + fmt(m.created_at), m.updated_at !== m.created_at && ("updated " + fmt(m.updated_at)),
     m.confirmed_at && ("confirmed " + fmt(m.confirmed_at)), m.batch_id && ("batch " + esc(m.batch_id)),
     m.supersedes && ("supersedes " + esc(m.supersedes)),
+    (m.helpful_count > 0 || m.harmful_count > 0) && ("feedback +" + (m.helpful_count || 0) + "/−" + (m.harmful_count || 0)),
     m.score != null && ("score " + Number(m.score).toFixed(3) + (m.matched && m.matched.length ? " [" + m.matched.join("+") + "]" : ""))].filter(Boolean).join(" · ");
   const by = { owner: "set by you", agent: "chosen by an agent", inherited: "from the memory it replaced", source: "from its source repo", model: "labeled in the background" }[m.area_source] || "not labeled yet";
   const isConflict = m.similar_to && m.status === "active" && m.similar_status === "active";
+  const flagged = isFlagged(m);
   const idEnc = escJs(m.id);
   let actions = "";
   if (mode === "pending" || m.status === "proposed") {
@@ -271,19 +290,43 @@ function memHtml(m, mode) {
       '<button class="sm" onclick="resolveConflict(decodeURIComponent(\'' + idEnc + '\'),\'keep_other\')">Keep old</button>' +
       '<button class="sm" onclick="resolveConflict(decodeURIComponent(\'' + idEnc + '\'),\'dismiss\')">Not a conflict</button>';
   }
+  if (mode === "flagged" || flagged) {
+    actions += '<button class="p sm" onclick="clearFlag(decodeURIComponent(\'' + idEnc + '\'))">Dismiss flag</button>';
+  }
   if (mode === "stale" || isStale(m)) {
-    actions += '<button class="p sm" onclick="touchMem(decodeURIComponent(\'' + idEnc + '\'))">Still current</button>';
+    actions += '<button class="p sm" onclick="touchMem(decodeURIComponent(\'' + idEnc + '\'))">Still current</button>' +
+      '<button class="sm" title="Never flag this project memory as stale" onclick="setEvergreen(decodeURIComponent(\'' + idEnc + '\'),true)">Evergreen</button>';
+  } else if (m.type === "project" && m.status === "active" && m.evergreen) {
+    actions += '<button class="sm" title="Allow staleness checks again" onclick="setEvergreen(decodeURIComponent(\'' + idEnc + '\'),false)">Unpin evergreen</button>';
   }
   if (m.supersedes || m.similar_to) {
     actions += '<button class="sm" onclick="toggleHistory(decodeURIComponent(\'' + idEnc + '\'), this)">History</button>';
   }
+  let whyHtml = "";
+  if (m.why) {
+    const w = m.why;
+    const parts = [
+      '<span class="pill area">' + esc(w.bucket) + '</span>',
+      w.relevance != null ? '<span class="pill">clef ' + Number(w.relevance).toFixed(3) + '</span>' : '',
+      w.similarity != null ? '<span class="pill">sim ' + Number(w.similarity).toFixed(3) + '</span>' : '',
+      w.keyword != null ? '<span class="pill">kw ' + Number(w.keyword).toFixed(2) + '</span>' : '',
+      w.harmful_penalty ? '<span class="pill st-rejected">penalty −' + Number(w.harmful_penalty).toFixed(2) + '</span>' : '',
+      w.mmr ? '<span class="pill">MMR</span>' : '',
+      '<span class="meta">~' + Number(w.est_tokens || 0) + ' tok</span>',
+    ].filter(Boolean).join(" ");
+    whyHtml = '<div class="row" style="margin-top:.25rem">' + parts + '</div>';
+  }
   return '<div class="mem" data-id="' + esc(m.id) + '">' +
     '<div class="row"><span class="pill">' + esc(m.type) + '</span><span class="pill st-' + esc(m.status) + '">' + esc(m.status) + '</span>' +
+    (m.evergreen ? '<span class="pill area">evergreen</span>' : '') +
+    (flagged ? '<span class="pill st-rejected">flagged</span>' : '') +
     (isStale(m) ? '<span class="pill st-stale">stale</span>' : '') +
     '<span class="pill area' + (m.area ? '' : ' general') + '" title="Area: ' + esc(m.area || "general") + ' (' + by + '). Click to change." onclick="pickArea(decodeURIComponent(\'' + idEnc + '\'))">' + esc(m.area || "general") + '</span>' +
     '<span class="c" style="flex:1">' + esc(m.content) + '</span></div>' +
+    (flagged && m.flagged_reason ? '<div class="sim"><b>Flagged by agent:</b> ' + esc(m.flagged_reason) + '</div>' : '') +
     (m.similar_to && m.status === "proposed" ? '<div class="sim">Similar to an existing memory' + (m.similar_content == null ? ' (since removed)' : ': ' + esc(m.similar_content)) + '</div>' : '') +
     (isConflict ? '<div class="sim"><b>May conflict with:</b> ' + esc(m.similar_content) + '</div>' : '') +
+    whyHtml +
     '<div class="row" style="margin-top:.3rem"><span class="meta" style="flex:1">' + meta + '</span>' + actions +
     '<button class="sm" onclick="edit(decodeURIComponent(\'' + idEnc + '\'))">Edit</button>' +
     '<button class="d sm" onclick="del(decodeURIComponent(\'' + idEnc + '\'))">Delete</button>' +
@@ -301,26 +344,31 @@ async function loadSettings() {
   const s = await call("/settings");
   $("mode").value = s.approval_mode;
   for (const k of ["superseded_days", "rejected_days", "audit_days"]) $("r_" + k).value = s.retention[k];
+  projectStaleDays = Number(s.project_stale_days ?? 60);
+  $("r_project_stale_days").value = projectStaleDays;
+  if ($("staledays-label")) $("staledays-label").textContent = projectStaleDays > 0 ? String(projectStaleDays) : "off (0)";
   const c = s.last_cleanup;
   $("lastclean").textContent = c ? "Last cleanup " + fmt(c.at) + ": removed " + c.superseded + " replaced, " + c.rejected + " rejected, " + c.audit + " log entries" : "No cleanup has run yet.";
   $("counts").textContent = Object.entries(s.counts).map(([k, v]) => v + " " + k).join(" · ");
   const ix = s.index;
   $("indexstatus").textContent = !ix || !ix.pending ? "Search index is up to date."
     : "Search index: " + ix.pending + " waiting" + (ix.failing ? ", " + ix.failing + " failing (" + ix.last_error + "), next retry " + fmt(ix.next_retry) : "") + ". Keyword search covers them meanwhile.";
-  const inboxTotal = Number(s.counts.proposed || 0) + Number(s.conflicts || 0) + Number(s.stale_projects || 0);
+  const inboxTotal = Number(s.counts.proposed || 0) + Number(s.conflicts || 0) + Number(s.flagged || 0) + Number(s.stale_projects || 0);
   const b = $("b_inbox");
   b.textContent = inboxTotal;
   b.style.display = inboxTotal > 0 ? "inline-block" : "none";
 }
 
 async function loadInbox() {
-  const [p, c, s] = await Promise.all([
+  const [p, c, f, s] = await Promise.all([
     call("/memories?status=proposed&limit=200"),
     call("/memories?conflicts=1&limit=200"),
+    call("/memories?flagged=1&limit=200"),
     call("/memories?stale=1&limit=200"),
   ]);
   $("pcount").textContent = p.total; render("pending", p.memories, "pending");
   $("ccount").textContent = c.total; render("conflicts", c.memories, "conflict");
+  $("fcount").textContent = f.total; render("flagged", f.memories, "flagged");
   $("scount").textContent = s.total; render("stale", s.memories, "stale");
   kbIndex = -1;
 }
@@ -328,17 +376,17 @@ async function loadInbox() {
 async function loadList() {
   const q = $("q").value.trim(), t = $("ftype").value, s = $("fstatus").value, a = $("farea").value, agent = $("agentview").checked;
   if (q) {
-    const r = await call("/recall?q=" + encodeURIComponent(q) + "&type=" + t + "&status=" + s + "&area=" + encodeURIComponent(a === "general" ? "" : a) + "&limit=30" + (agent ? "&complete=1" : ""));
+    const r = await call("/recall?q=" + encodeURIComponent(q) + "&type=" + t + "&status=" + s + "&area=" + encodeURIComponent(a === "general" ? "" : a) + "&limit=30" + (agent ? "&complete=1&explain=1" : ""));
     render("list", r.results);
     $("pager").innerHTML = "";
     if (agent) {
-      const approxTokens = Math.round(JSON.stringify(r).length / 4);
+      const approxTokens = r.total_est_tokens ?? Math.round(JSON.stringify(r).length / 4);
       let info = '<div class="row"><span class="pill">mode: ' + esc(r.mode) + '</span>' +
         (r.judged ? '<span class="pill area">Clef judged</span>' : '<span class="pill st-superseded">scoring fallback</span>') +
         (r.area ? '<span class="pill area">area: ' + esc(r.area) + '</span>' : '') +
         (r.complete && r.complete.length ? '<span class="pill">complete: ' + esc(r.complete.join(", ")) + '</span>' : '') +
         (r.partial && r.partial.length ? '<span class="pill st-proposed">partial: ' + esc(r.partial.join("; ")) + '</span>' : '') +
-        '<span class="meta">~' + approxTokens + ' tokens · ' + r.results.length + ' memories</span></div>';
+        '<span class="meta">~' + approxTokens + ' packed tokens · ' + r.results.length + ' memories</span></div>';
       if (r.area_summary) {
         info += '<div class="summary-box"><b>Area summary (' + esc(r.area_summary.area) + ')</b> <span class="meta">updated ' + fmt(r.area_summary.updated_at) + '</span>\n' + esc(r.area_summary.summary) + '</div>';
       }
@@ -565,6 +613,39 @@ async function touchMem(id) {
   const r = await call("/memories/" + encodeURIComponent(id) + "/touch", "POST");
   if (r.ok) { toast("Marked still current"); refresh(); }
 }
+async function setEvergreen(id, evergreen) {
+  const r = await call("/memories/" + encodeURIComponent(id) + "/evergreen", "POST", { evergreen });
+  if (r.ok) { toast(evergreen ? "Marked evergreen (won't expire)" : "Evergreen removed"); refresh(); }
+}
+async function clearFlag(id) {
+  const r = await call("/memories/" + encodeURIComponent(id) + "/outcome", "POST", { signal: "clear" });
+  if (r.ok) { toast("Flag dismissed"); refresh(); }
+}
+async function loadDoctor() {
+  const d = await call("/doctor");
+  const badge = $("docbadge");
+  badge.textContent = d.ok ? "healthy" : "needs attention";
+  badge.className = "pill " + (d.ok ? "st-active" : "st-proposed");
+  const rows = [
+    "Index queue: " + d.index.pending + " pending, " + d.index.failing + " failing",
+    "Area jobs: " + d.area_jobs.pending + " pending, " + d.area_jobs.failing + " failing (" + d.area_jobs.stuck + " stuck)",
+    "Merge jobs: " + d.merge_jobs.pending + " pending, " + d.merge_jobs.failing + " failing (" + d.merge_jobs.stuck + " stuck)",
+    "Embedding drift: " + d.embedding_drift + " memories missing/stale embeddings",
+    "Area summaries: " + d.dirty_summaries + " needing refresh",
+    "Inbox debt: " + d.content_debt.proposed + " proposed, " + d.content_debt.conflicts + " conflicts, " + d.content_debt.flagged + " flagged, " + d.content_debt.stale_projects + " stale",
+  ];
+  const anyFailing = d.index.failing > 0 || d.area_jobs.failing > 0 || d.merge_jobs.failing > 0;
+  $("doctor").innerHTML = '<div class="meta" style="line-height:1.7">' + rows.map(esc).join("<br>") + '</div>' +
+    '<div class="row" style="margin-top:.5rem">' +
+    (anyFailing ? '<button class="p sm" onclick="repairDoctor(\'retry_jobs\')">Retry failed jobs</button>' : '') +
+    (d.embedding_drift > 0 ? '<button class="p sm" onclick="repairDoctor(\'reembed_missing\')">Re-embed missing (' + d.embedding_drift + ')</button>' : '') +
+    (d.dirty_summaries > 0 ? '<button class="sm" onclick="repairDoctor(\'refresh_summaries\')">Refresh summaries (' + d.dirty_summaries + ')</button>' : '') +
+    '</div>';
+}
+async function repairDoctor(action) {
+  const r = await call("/doctor/repair", "POST", { action });
+  if (r.ok) { toast("Repair queued (" + action + ")"); loadDoctor(); loadSettings(); }
+}
 
 async function refresh() { await Promise.all([loadSettings(), loadInbox(), loadAreas(), loadMerges(), loadList(), loadBatches()]); }
 
@@ -594,7 +675,8 @@ async function loadDefaultGuide() {
 async function saveGuide() { const r = await call("/guide", "PUT", { content: $("guide").value }); if (r.ok) { toast("Guide v" + r.version); $("gdiff").style.display = "none"; loadGuide(); } }
 async function saveRetention() {
   const retention = {}; for (const k of ["superseded_days", "rejected_days", "audit_days"]) retention[k] = $("r_" + k).value;
-  const r = await call("/settings", "PUT", { retention }); if (r.ok) { toast("History settings saved"); loadSettings(); }
+  const r = await call("/settings", "PUT", { retention, project_stale_days: $("r_project_stale_days").value });
+  if (r.ok) { toast("Settings saved"); loadSettings(); loadInbox(); }
 }
 async function cleanupNow() {
   if (!confirm("Remove history older than these periods now?")) return;

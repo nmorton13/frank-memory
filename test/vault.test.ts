@@ -1441,3 +1441,103 @@ describe("stale project memories, conflict resolution, history chain, and exclus
     expect(r.results.some((m) => m.id === target.id)).toBe(true);
   });
 });
+
+describe("outcome feedback, evergreen staleness, avoid type, doctor, and recall explain", () => {
+  it("tracks harmful/helpful outcomes, demotes flagged memories, and refreshes project staleness on helpful", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const good = await h.vault.remember({ content: "Deploy target uses Cloudflare Workers prod.", type: "fact", actor: "ui" });
+    const bad = await h.vault.remember({ content: "Deploy target uses Cloudflare Workers staging.", type: "fact", actor: "ui" });
+
+    // Flag bad as harmful
+    const r = await h.vault.reportOutcome(bad.id as string, "harmful", { reason: "Staging was removed", actor: "mcp:Claude" });
+    expect(r).toMatchObject({ ok: true, harmful_count: 1, flagged_reason: "Staging was removed" });
+    expect((await h.vault.listMemories({ flagged: true })).memories.map((m) => m.id)).toEqual([bad.id]);
+    expect((await h.vault.getSettings()).flagged).toBe(1);
+
+    // Recall demotes the flagged memory below the unflagged one
+    const rec = await h.vault.recall({ query: "Cloudflare Workers deploy target", explain: true });
+    expect(rec.results[0].id).toBe(good.id);
+    const badHit = rec.results.find((m) => m.id === bad.id) as { harmful_penalty?: number; why?: { harmful_penalty?: number } } | undefined;
+    expect(badHit?.harmful_penalty).toBeGreaterThan(0);
+    expect(badHit?.why?.harmful_penalty).toBeGreaterThan(0);
+
+    // Owner dismisses flag
+    expect(await h.vault.reportOutcome(bad.id as string, "clear", { actor: "ui" })).toMatchObject({ ok: true, harmful_count: 0 });
+    expect((await h.vault.listMemories({ flagged: true })).memories).toHaveLength(0);
+
+    // Helpful outcome refreshes stale project memory
+    const proj = await h.vault.remember({ content: "Migration project is in phase 2.", type: "project", actor: "ui" });
+    h.db.prepare(`UPDATE memories SET updated_at = '2025-01-01T00:00:00.000Z' WHERE id = ?`).run(proj.id);
+    expect((await h.vault.listMemories({ stale: true })).memories.map((m) => m.id)).toEqual([proj.id]);
+    await h.vault.reportOutcome(proj.id as string, "helpful", { actor: "mcp:Claude" });
+    expect((await h.vault.listMemories({ stale: true })).memories).toHaveLength(0);
+  });
+
+  it("supports evergreen project memories and configurable project_stale_days", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const p1 = await h.vault.remember({ content: "NAS runs TrueNAS on 4 bays.", type: "project", actor: "ui" });
+    const p2 = await h.vault.remember({ content: "NAS backup script is halfway written.", type: "project", actor: "ui" });
+    h.db.prepare(`UPDATE memories SET updated_at = '2025-01-01T00:00:00.000Z'`).run();
+
+    expect((await h.vault.listMemories({ stale: true })).total).toBe(2);
+    await h.vault.setEvergreen(p1.id as string, true, "ui");
+    expect((await h.vault.listMemories({ stale: true })).memories.map((m) => m.id)).toEqual([p2.id]);
+
+    // Disabling staleness (0) clears stale list
+    expect(await h.vault.setProjectStaleDays(0, "ui")).toMatchObject({ ok: true, project_stale_days: 0 });
+    expect((await h.vault.listMemories({ stale: true })).total).toBe(0);
+    expect((await h.vault.getSettings()).stale_projects).toBe(0);
+  });
+
+  it("stores 'avoid' anti-patterns and includes them in large-area recall fallback + explain output", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    for (let i = 0; i < 22; i++) {
+      await h.vault.remember({ content: `Rocket note ${i} about propulsion tuning.`, type: "note", area: "rocket", actor: "ui" });
+    }
+    const avoid = await h.vault.remember({ content: "Never run rocket tests without cooling enabled.", type: "avoid", area: "rocket", actor: "ui" });
+    expect(avoid).toMatchObject({ ok: true });
+
+    const r = await h.vault.recall({ query: "rocket launch checklist", area: "rocket", complete: true, explain: true });
+    expect(r.results.some((m) => m.id === avoid.id)).toBe(true);
+    expect((r as { total_est_tokens?: number }).total_est_tokens).toBeGreaterThan(0);
+    const avoidRow = r.results.find((m) => m.id === avoid.id) as { why?: { bucket: string; est_tokens: number } };
+    expect(avoidRow.why?.est_tokens).toBeGreaterThan(0);
+  });
+
+  it("doctor detects embedding drift and failing jobs, and repairDoctor queues fixes", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const m = await h.vault.remember({ content: "Doctor health test memory.", type: "fact", actor: "ui" });
+    // Simulate embedding drift + failing job
+    h.db.prepare(`UPDATE memories SET embedded_hash = 'stale-hash' WHERE id = ?`).run(m.id);
+    h.db.prepare(`INSERT OR REPLACE INTO index_jobs(memory_id, seq, reembed, attempts, next_at, last_error) VALUES (?, 1, 0, 3, '2026-01-01T00:00:00Z', 'boom')`).run(m.id);
+
+    const before = await h.vault.doctor();
+    expect(before.ok).toBe(false);
+    expect(before.embedding_drift).toBe(1);
+    expect(before.index.failing).toBe(1);
+
+    expect(await h.vault.repairDoctor("retry_jobs", "ui")).toMatchObject({ ok: true, action: "retry_jobs", reset: { index: 1 } });
+    expect(await h.vault.repairDoctor("reembed_missing", "ui")).toMatchObject({ ok: true, action: "reembed_missing", queued: 1 });
+  });
+
+  it("preserves outcome counts, evergreen, avoid type, and project_stale_days across backup & restore", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const a = await h.vault.remember({ content: "Never force-push main.", type: "avoid", actor: "ui" });
+    const p = await h.vault.remember({ content: "Core architecture is Cloudflare Workers.", type: "project", actor: "ui" });
+    await h.vault.reportOutcome(a.id as string, "helpful", { actor: "mcp:Claude" });
+    await h.vault.reportOutcome(p.id as string, "harmful", { reason: "Needs check", actor: "mcp:Claude" });
+    await h.vault.setEvergreen(p.id as string, true, "ui");
+    await h.vault.setProjectStaleDays(90, "ui");
+
+    const snap = await h.vault.backup();
+    const h2 = createVault({ approvalMode: "auto" });
+    const res = await h2.vault.restore(snap);
+    expect(res).toMatchObject({ ok: true });
+
+    const a2 = await h2.vault.getMemory(a.id as string);
+    const p2 = await h2.vault.getMemory(p.id as string);
+    expect(a2).toMatchObject({ type: "avoid", helpful_count: 1, harmful_count: 0, evergreen: 0 });
+    expect(p2).toMatchObject({ type: "project", harmful_count: 1, flagged_reason: "Needs check", evergreen: 1 });
+    expect((await h2.vault.getSettings()).project_stale_days).toBe(90);
+  });
+});

@@ -43,7 +43,7 @@ export async function backupVault(deps: BackupDeps, opts: { embeddings?: boolean
     guide_history: all(`SELECT version, content, updated_at, actor FROM guide_history ORDER BY id`),
     settings: Object.fromEntries(all(`SELECT key, value FROM settings`).filter((r) => !LOCAL_SETTINGS.includes(r.key)).map((r) => [r.key, r.value])),
     memories: all(`SELECT id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at,
-        similar_to, embedded_hash, embedding, area, area_source, area_hint FROM memories ORDER BY created_at, id`)
+        similar_to, embedded_hash, embedding, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen FROM memories ORDER BY created_at, id`)
       .map((m) => ({ ...m, embedding: withEmbeddings && m.embedding ? bufferToBase64(m.embedding) : null })),
     exclusions: all(`SELECT id, pattern_hash, description, created_at FROM exclusions ORDER BY created_at, id`),
     batches: all(`SELECT id, source, added, created_at, undone_at FROM batches ORDER BY created_at, id`),
@@ -76,10 +76,12 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
       deps.sql.exec(`DELETE FROM settings WHERE key NOT IN (${LOCAL_SETTINGS.map(() => "?").join(",")})`, ...LOCAL_SETTINGS);
       for (const m of memories)
         deps.sql.exec(`INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at,
-            created_at, updated_at, similar_to, embedding, embedded_hash, area, area_source, area_hint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            created_at, updated_at, similar_to, embedding, embedded_hash, area, area_source, area_hint,
+            helpful_count, harmful_count, flagged_reason, evergreen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           m.id, m.content, m.type, m.status, m.supersedes ?? null, m.source ?? null, m.content_hash, m.batch_id ?? null, m.source_date ?? null,
           m.confirmed_at ?? null, m.created_at, m.updated_at, m.similar_to ?? null, m.embedding, m.embedding ? m.content_hash : null,
-          m.area ?? null, m.area_source ?? null, m.area_hint ?? null);
+          m.area ?? null, m.area_source ?? null, m.area_hint ?? null,
+          Number(m.helpful_count ?? 0), Number(m.harmful_count ?? 0), m.flagged_reason ?? null, m.evergreen ? 1 : 0);
       for (const a of b.areas ?? []) {
         const emb = sameModel && a.embedding ? base64ToBuffer(a.embedding) : null;
         deps.sql.exec(`INSERT INTO areas(name, aliases, description, embedding, summary, summary_updated_at, summary_dirty, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,

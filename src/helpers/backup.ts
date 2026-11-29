@@ -32,6 +32,7 @@ export interface BackupMemory {
   created_at: string; updated_at: string; similar_to: string | null;
   embedded_hash: string | null; embedding: string | null;
   area?: string | null; area_source?: string | null; area_hint?: string | null;
+  helpful_count?: number; harmful_count?: number; flagged_reason?: string | null; evergreen?: number | boolean;
 }
 
 export interface BackupArea {
@@ -67,11 +68,15 @@ export function parseBackup(x: unknown): { backup: Backup } | { error: string } 
     const i = o[name].findIndex((r: any) => !r || typeof r !== "object" || !ok(r));
     return i === -1 ? null : `${name}[${i}] is malformed`;
   };
+  const optCount = (v: unknown) => v === null || v === undefined || (Number.isInteger(v) && (v as number) >= 0);
+  const optFlag = (v: unknown) => v === null || v === undefined || typeof v === "boolean" || v === 0 || v === 1;
   const problem =
     list("memories", (m) => id(m.id) && str(m.content) && m.content.trim() && STORED_TYPES.includes(m.type) &&
       (MEMORY_STATUSES as readonly string[]).includes(m.status) && str(m.created_at) && str(m.updated_at) &&
       [m.source, m.content_hash, m.source_date, m.confirmed_at, m.embedded_hash, m.embedding,
-        m.area, m.area_source, m.area_hint].every(opt) && [m.supersedes, m.batch_id, m.similar_to].every(optId)) ??
+        m.area, m.area_source, m.area_hint, m.flagged_reason].every(opt) &&
+      [m.supersedes, m.batch_id, m.similar_to].every(optId) &&
+      optCount(m.helpful_count) && optCount(m.harmful_count) && optFlag(m.evergreen)) ??
     (o.areas === undefined ? null : list("areas", (a) => areaName(a.name) && Array.isArray(a.aliases) && a.aliases.every(str) && str(a.description) &&
       str(a.created_by) && str(a.created_at) && [a.embedding, a.summary, a.summary_updated_at].every(opt))) ??
     list("exclusions", (e) => id(e.id) && str(e.pattern_hash) && str(e.created_at) && opt(e.description)) ??

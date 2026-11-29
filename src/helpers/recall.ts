@@ -42,6 +42,21 @@ export interface RecallSignals {
   updatedAtMs: number;
   /** The memory is in the area the question is about. */
   inArea?: boolean;
+  /** Outcome feedback counts (asymmetric 4:1 penalty when harmful > helpful/4). */
+  helpfulCount?: number;
+  harmfulCount?: number;
+}
+
+/**
+ * Asymmetric "trauma" penalty: harmful feedback weighs 4x heavier than helpful feedback.
+ * Returns a score penalty in [0, 0.35] when harmful*4 > helpful; 0 otherwise. No time-based decay.
+ */
+export function outcomePenalty(helpfulCount?: number | null, harmfulCount?: number | null): number {
+  const harmful = Math.max(0, Number(harmfulCount ?? 0));
+  const helpful = Math.max(0, Number(helpfulCount ?? 0));
+  const net = harmful * 4 - helpful;
+  if (net <= 0) return 0;
+  return Number(Math.min(0.35, 0.15 + 0.05 * Math.min(net / 4, 4)).toFixed(4));
 }
 
 /**
@@ -55,7 +70,8 @@ export function scoreRecallHit(h: RecallSignals, nowMs = Date.now()): number {
   const kw = Math.min(Math.max(h.keyword ?? 0, 0), 1);
   const ageDays = Math.max(0, (nowMs - h.updatedAtMs) / 86_400_000);
   const status = h.status === "active" ? ACTIVE_BONUS : h.status === "proposed" ? 0 : -OTHER_STATUS_PENALTY;
-  return SEMANTIC_WEIGHT * sem + KEYWORD_WEIGHT * kw + status + RECENCY_BONUS * Math.exp(-ageDays / 180) + (h.inArea ? AREA_BONUS : 0);
+  const penalty = outcomePenalty(h.helpfulCount, h.harmfulCount);
+  return Math.max(0, SEMANTIC_WEIGHT * sem + KEYWORD_WEIGHT * kw + status + RECENCY_BONUS * Math.exp(-ageDays / 180) + (h.inArea ? AREA_BONUS : 0) - penalty);
 }
 
 /** bm25 values (lower = better, typically negative) -> strength in (0, 1] relative to the best one. */
@@ -95,6 +111,56 @@ export function bestMatch<T extends { vec: Float32Array }>(q: Float32Array, pool
     if (d > bestSim) { bestSim = d; best = p; }
   }
   return best ? { item: best, sim: bestSim } : null;
+}
+
+/** Default MMR trade-off: 0.75 favors relevance while still demoting near-redundant paraphrases. */
+export const MMR_LAMBDA = 0.75;
+
+/**
+ * Maximal Marginal Relevance selection over score-sorted candidates using cached embeddings.
+ * Keeps top relevance first while penalizing candidates that are very similar to already-selected items.
+ * Candidates without embeddings keep their relevance score without a diversity penalty.
+ */
+export function applyMmr<T extends { id: string; score: number }>(
+  items: T[],
+  embeddings: Map<string, Float32Array>,
+  opts: { lambda?: number; limit: number },
+): { selected: T[]; reordered: boolean } {
+  const { limit } = opts;
+  const lambda = opts.lambda ?? MMR_LAMBDA;
+  if (items.length <= 1 || limit <= 1 || !embeddings.size) return { selected: items.slice(0, limit), reordered: false };
+  const pool = [...items];
+  const selected: T[] = [];
+  const selectedVecs: Float32Array[] = [];
+  let reordered = false;
+  const maxScore = Math.max(1, ...pool.map((x) => x.score));
+  const norm = (s: number) => Math.max(0, s) / maxScore;
+
+  while (selected.length < limit && pool.length) {
+    let bestIdx = 0;
+    if (selectedVecs.length > 0) {
+      let bestVal = -Infinity;
+      for (let i = 0; i < pool.length; i++) {
+        const rel = norm(pool[i].score);
+        const vec = embeddings.get(pool[i].id);
+        let maxSim = 0;
+        if (vec) {
+          for (const sv of selectedVecs) {
+            const sim = cosine(vec, sv);
+            if (sim > maxSim) maxSim = sim;
+          }
+        }
+        const val = lambda * rel - (1 - lambda) * Math.max(0, maxSim);
+        if (val > bestVal) { bestVal = val; bestIdx = i; }
+      }
+      if (bestIdx !== 0) reordered = true;
+    }
+    const [picked] = pool.splice(bestIdx, 1);
+    selected.push(picked);
+    const pv = embeddings.get(picked.id);
+    if (pv) selectedVecs.push(pv);
+  }
+  return { selected, reordered };
 }
 
 // ---------- near-duplicate detection (bulk import) ----------

@@ -385,4 +385,49 @@ describe("isStaleProject & cleanAreaSummary", () => {
   it("strips markdown fences from area summaries", () => {
     expect(cleanAreaSummary("```markdown\n- Bullet one\n- Bullet two\n```")).toBe("- Bullet one\n- Bullet two");
   });
+
+  it("respects evergreen flag and custom project_stale_days (including 0 = off)", () => {
+    const now = Date.parse("2026-11-28T00:00:00Z");
+    const oldDate = "2026-09-01T00:00:00Z";
+    expect(isStaleProject({ type: "project", status: "active", updated_at: oldDate, evergreen: 1 }, now)).toBe(false);
+    expect(isStaleProject({ type: "project", status: "active", updated_at: oldDate }, now, 0)).toBe(false);
+    expect(isStaleProject({ type: "project", status: "active", updated_at: oldDate }, now, 120)).toBe(false);
+    expect(isStaleProject({ type: "project", status: "active", updated_at: oldDate }, now, 30)).toBe(true);
+  });
+});
+
+describe("outcome feedback, avoid type & MMR", () => {
+  it("applies 4:1 asymmetric outcome penalty and flags harmful memories in slimMemory", async () => {
+    const { outcomePenalty, isFlaggedHarmful, isMemoryType } = await import("../src/helpers");
+    expect(isMemoryType("avoid")).toBe(true);
+    expect(outcomePenalty(0, 0)).toBe(0);
+    expect(outcomePenalty(3, 0)).toBe(0);
+    expect(outcomePenalty(0, 1)).toBeCloseTo(0.2, 4);
+    expect(outcomePenalty(0, 2)).toBeCloseTo(0.25, 4);
+    expect(outcomePenalty(0, 10)).toBe(0.35);
+    expect(outcomePenalty(4, 1)).toBe(0);
+    expect(isFlaggedHarmful({ helpful_count: 3, harmful_count: 1 })).toBe(true);
+    expect(isFlaggedHarmful({ helpful_count: 4, harmful_count: 1 })).toBe(false);
+    expect(slimMemory({
+      id: "m1", content: "Old host", type: "fact", status: "active",
+      helpful_count: 0, harmful_count: 1, flagged_reason: "Server moved",
+    })).toMatchObject({ flagged: true, flagged_reason: "Server moved" });
+  });
+
+  it("applies MMR to demote near-redundant hits in favor of distinct relevant hits", async () => {
+    const { applyMmr } = await import("../src/helpers");
+    const items = [
+      { id: "a1", score: 0.95 },
+      { id: "a2", score: 0.94 }, // near-identical vector to a1
+      { id: "b1", score: 0.90 }, // orthogonal vector
+    ];
+    const embs = new Map<string, Float32Array>([
+      ["a1", new Float32Array([1, 0, 0])],
+      ["a2", new Float32Array([0.999, 0.04, 0])],
+      ["b1", new Float32Array([0, 1, 0])],
+    ]);
+    const { selected, reordered } = applyMmr(items, embs, { lambda: 0.75, limit: 2 });
+    expect(reordered).toBe(true);
+    expect(selected.map((x) => x.id)).toEqual(["a1", "b1"]);
+  });
 });

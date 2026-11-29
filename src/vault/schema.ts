@@ -1,4 +1,4 @@
-// Durable Object SQLite schema and idempotent v1..v12 migrations.
+// Durable Object SQLite schema and idempotent v1..v13 migrations.
 import type { Env } from "../env";
 import { defaultGuide } from "../guide";
 import { collapseVia } from "../helpers";
@@ -14,7 +14,7 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
     CREATE TABLE IF NOT EXISTS memories (
       id TEXT PRIMARY KEY,
       content TEXT NOT NULL,
-      type TEXT NOT NULL DEFAULT 'note' CHECK (type IN ('fact','preference','decision','task','note','project')),
+      type TEXT NOT NULL DEFAULT 'note' CHECK (type IN ('fact','preference','avoid','decision','task','note','project')),
       status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('active','proposed','superseded','rejected')),
       supersedes TEXT, source TEXT, content_hash TEXT NOT NULL, batch_id TEXT,
       source_date TEXT, confirmed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -111,6 +111,55 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
     sql.exec(`ALTER TABLE areas ADD COLUMN summary TEXT`);
     sql.exec(`ALTER TABLE areas ADD COLUMN summary_updated_at TEXT`);
     sql.exec(`ALTER TABLE areas ADD COLUMN summary_dirty INTEGER NOT NULL DEFAULT 1`);
+  }
+  // v13: outcome feedback counters, evergreen flag, and 'avoid' memory type.
+  if (!cols.includes("helpful_count")) sql.exec(`ALTER TABLE memories ADD COLUMN helpful_count INTEGER NOT NULL DEFAULT 0`);
+  if (!cols.includes("harmful_count")) sql.exec(`ALTER TABLE memories ADD COLUMN harmful_count INTEGER NOT NULL DEFAULT 0`);
+  if (!cols.includes("flagged_reason")) sql.exec(`ALTER TABLE memories ADD COLUMN flagged_reason TEXT`);
+  if (!cols.includes("evergreen")) sql.exec(`ALTER TABLE memories ADD COLUMN evergreen INTEGER NOT NULL DEFAULT 0`);
+  const memSql = String(sql.exec(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories'`).one().sql);
+  if (!memSql.includes("'avoid'")) {
+    sql.exec(`
+      DROP TRIGGER IF EXISTS memories_ai;
+      DROP TRIGGER IF EXISTS memories_ad;
+      DROP TRIGGER IF EXISTS memories_au;
+      CREATE TABLE memories_v13 (
+        id TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        type TEXT NOT NULL DEFAULT 'note' CHECK (type IN ('fact','preference','avoid','decision','task','note','project')),
+        status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('active','proposed','superseded','rejected')),
+        supersedes TEXT, source TEXT, content_hash TEXT NOT NULL, batch_id TEXT,
+        source_date TEXT, confirmed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        embedding BLOB, similar_to TEXT, area TEXT, area_source TEXT, area_hint TEXT,
+        area_terms TEXT, embedded_hash TEXT,
+        helpful_count INTEGER NOT NULL DEFAULT 0, harmful_count INTEGER NOT NULL DEFAULT 0,
+        flagged_reason TEXT, evergreen INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO memories_v13(id, content, type, status, supersedes, source, content_hash, batch_id,
+        source_date, confirmed_at, created_at, updated_at, embedding, similar_to, area, area_source, area_hint,
+        area_terms, embedded_hash, helpful_count, harmful_count, flagged_reason, evergreen)
+      SELECT id, content, type, status, supersedes, source, content_hash, batch_id,
+        source_date, confirmed_at, created_at, updated_at, embedding, similar_to, area, area_source, area_hint,
+        area_terms, embedded_hash, helpful_count, harmful_count, flagged_reason, evergreen FROM memories;
+      DROP TABLE memories;
+      ALTER TABLE memories_v13 RENAME TO memories;
+      CREATE INDEX IF NOT EXISTS idx_mem_upd ON memories(updated_at);
+      CREATE INDEX IF NOT EXISTS idx_mem_hash ON memories(content_hash);
+      CREATE INDEX IF NOT EXISTS idx_mem_status ON memories(status, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_mem_batch ON memories(batch_id);
+      CREATE INDEX IF NOT EXISTS idx_mem_area ON memories(area, status);
+      CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, content, area_terms) VALUES (new.rowid, new.content, new.area_terms);
+      END;
+      CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content, area_terms) VALUES ('delete', old.rowid, old.content, old.area_terms);
+      END;
+      CREATE TRIGGER memories_au AFTER UPDATE OF content, area_terms ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content, area_terms) VALUES ('delete', old.rowid, old.content, old.area_terms);
+        INSERT INTO memories_fts(rowid, content, area_terms) VALUES (new.rowid, new.content, new.area_terms);
+      END;
+      INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');
+    `);
   }
   if (addAreas) hooks.relabelAreas("backfill");
   // v8: labels from an area named in the text are no longer a rule; those memories go to the model instead.

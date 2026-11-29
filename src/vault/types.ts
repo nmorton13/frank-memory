@@ -14,11 +14,26 @@ export interface Memory {
   similar_to: string | null; similar_content: string | null; similar_status: string | null;
   /** The project or area the memory belongs to (null = general); see pickArea. */
   area: string | null; area_source: string | null; area_hint: string | null;
+  /** Outcome feedback counters (harmful weighs 4x heavier than helpful) and evergreen flag. */
+  helpful_count: number; harmful_count: number; flagged_reason: string | null; evergreen: number;
 }
-export interface RecallHit extends Memory { score: number; matched: ("semantic" | "keyword")[]; similarity?: number; relevance?: number }
-export interface ListFilters { type?: string; status?: string; batch_id?: string; q?: string; area?: string; conflicts?: boolean; stale?: boolean }
+export interface RecallWhy {
+  bucket: "search" | "area" | "area_prefs" | "general" | "general_prefs";
+  matched?: ("semantic" | "keyword")[];
+  similarity?: number;
+  keyword?: number;
+  relevance?: number;
+  harmful_penalty?: number;
+  mmr?: boolean;
+  est_tokens: number;
+}
+export interface RecallHit extends Memory {
+  score: number; matched: ("semantic" | "keyword")[]; similarity?: number; keyword?: number; relevance?: number;
+  harmful_penalty?: number; why?: RecallWhy;
+}
+export interface ListFilters { type?: string; status?: string; batch_id?: string; q?: string; area?: string; conflicts?: boolean; stale?: boolean; flagged?: boolean }
 
-export const COLS = "id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, area, area_source, area_hint, " +
+export const COLS = "id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, " +
   "(SELECT s.content FROM memories s WHERE s.id = memories.similar_to) AS similar_content, " +
   "(SELECT s.status FROM memories s WHERE s.id = memories.similar_to) AS similar_status";
 

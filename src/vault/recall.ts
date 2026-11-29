@@ -1,13 +1,13 @@
-// Hybrid semantic + keyword recall, Clef relevance/conflict judging, and area/general budget loading.
+// Hybrid semantic + keyword recall, Clef relevance/conflict judging, MMR diversity, and area/general budget loading.
 import type { Env } from "../env";
 import {
-  AREA_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, AREA_BONUS, AreaDef, areasNamedIn, chunk,
+  applyMmr, AREA_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, AREA_BONUS, AreaDef, areasNamedIn, chunk,
   CLEF_MAX, CLEF_MIN_RELEVANCE, CLEF_MODEL, CLEF_SEMANTIC_CANDIDATES, CLEF_TIMEOUT_MS, conflictQuestion, cosine,
   dominantArea, GENERAL_ALL_BUDGET_TOKENS, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES,
-  keywordStrengths, MIN_SEMANTIC_SIM, normalizeArea, relevanceQuestion, resolveArea, sanitizeFtsQuery,
-  scoreRecallHit, slimMemory, TYPE_ORDER, VECTORIZE_TIMEOUT_MS, withTimeout,
+  keywordStrengths, MIN_SEMANTIC_SIM, normalizeArea, outcomePenalty, PROJECT_STALE_DAYS, relevanceQuestion, resolveArea,
+  sanitizeFtsQuery, scoreRecallHit, slimMemory, TYPE_ORDER, VECTORIZE_TIMEOUT_MS, withTimeout,
 } from "../helpers";
-import { COLS, FRESH_WINDOW_MS, Memory, RecallHit } from "./types";
+import { COLS, FRESH_WINDOW_MS, Memory, RecallHit, RecallWhy } from "./types";
 
 export interface RecallDeps {
   sql: SqlStorage;
@@ -15,12 +15,29 @@ export interface RecallDeps {
   areaDefs: () => AreaDef[];
   get: (id: string) => Memory | null;
   embed: (texts: string[]) => Promise<number[][] | null>;
+  staleDays?: () => number;
+}
+
+const estTokens = (m: Memory | RecallHit, staleDays: number) => Math.ceil(JSON.stringify(slimMemory(m, { staleDays })).length / 4);
+
+function loadEmbeddings(sql: SqlStorage, ids: string[]): Map<string, Float32Array> {
+  const out = new Map<string, Float32Array>();
+  if (!ids.length) return out;
+  const placeholders = ids.map(() => "?").join(",");
+  for (const r of sql.exec(
+    `SELECT id, embedding FROM memories WHERE id IN (${placeholders}) AND embedding IS NOT NULL AND embedded_hash = content_hash`,
+    ...ids,
+  )) {
+    out.set(r.id as string, new Float32Array(r.embedding as ArrayBuffer));
+  }
+  return out;
 }
 
 export async function recallMemories(
   deps: RecallDeps,
-  input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean },
+  input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean; explain?: boolean },
 ) {
+  const staleDays = deps.staleDays ? deps.staleDays() : PROJECT_STALE_DAYS;
   const areas = deps.areaDefs();
   const asked = normalizeArea(input.area);
   const named = areasNamedIn(input.query ?? "", areas);
@@ -28,66 +45,112 @@ export async function recallMemories(
   // Agent recall has Clef judge the matches; dashboard search stays on embedding-and-keyword scoring.
   const found = await searchMemories(deps, { ...input, area: explicitArea, judge: !!input.complete });
   const area = found.area;
-  if (!input.complete) return { mode: found.mode, results: found.results, ...(area ? { area } : {}) };
-  const results: (Memory | RecallHit)[] = [...found.results];
+  const attachWhy = (m: Memory | RecallHit, bucket: RecallWhy["bucket"]): Memory | RecallHit => {
+    if (!input.explain) return m;
+    const h = m as RecallHit;
+    const why: RecallWhy = {
+      bucket,
+      ...(bucket === "search" && h.matched ? { matched: h.matched } : {}),
+      ...(bucket === "search" && h.similarity !== undefined ? { similarity: h.similarity } : {}),
+      ...(bucket === "search" && h.keyword !== undefined ? { keyword: h.keyword } : {}),
+      ...(bucket === "search" && h.relevance !== undefined ? { relevance: h.relevance } : {}),
+      ...(bucket === "search" && h.harmful_penalty ? { harmful_penalty: h.harmful_penalty } : {}),
+      ...(bucket === "search" && found.mmr ? { mmr: true } : {}),
+      est_tokens: estTokens(m, staleDays),
+    };
+    return { ...m, why } as RecallHit;
+  };
+  if (!input.complete) {
+    const results = found.results.map((h) => attachWhy(h, "search")) as RecallHit[];
+    return {
+      mode: found.mode,
+      ...(area ? { area } : {}),
+      ...(input.explain ? { total_est_tokens: results.reduce((n, r) => n + (r.why?.est_tokens ?? 0), 0) } : {}),
+      results,
+    };
+  }
+  const results: (Memory | RecallHit)[] = found.results.map((h) => attachWhy(h, "search"));
   const seen = new Set(results.map((h) => h.id));
   const complete: string[] = [];
-  const add = (label: string, rows: Memory[] | null) => {
+  const add = (label: string, bucket: RecallWhy["bucket"], rows: Memory[] | null) => {
     if (!rows) return;
     complete.push(label);
-    for (const m of rows) if (!seen.has(m.id)) { seen.add(m.id); results.push(m); }
+    for (const m of rows) if (!seen.has(m.id)) { seen.add(m.id); results.push(attachWhy(m, bucket)); }
   };
   let area_summary: { area: string; summary: string; updated_at: string | null } | undefined;
   if (area) {
-    const whole = wholeArea(deps.sql, input, area, AREA_ALL_BUDGET_TOKENS);
-    if (whole || input.type) add(area, whole);
+    const whole = wholeArea(deps.sql, input, area, AREA_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, staleDays);
+    if (whole || input.type) add(area, "area", whole);
     else {
-      const prefs = wholeArea(deps.sql, { ...input, type: "preference" }, area, AREA_ALL_BUDGET_TOKENS);
-      if (prefs?.length) add(`${area} preferences`, prefs);
+      // Include both preferences and 'avoid' anti-patterns when an area overflows its full budget.
+      const prefs = wholeArea(deps.sql, { ...input, types: ["preference", "avoid"] }, area, AREA_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, staleDays);
+      if (prefs?.length) add(`${area} preferences`, "area_prefs", prefs);
       const srow = deps.sql.exec(`SELECT summary, summary_updated_at FROM areas WHERE name = ? AND summary IS NOT NULL`, area).toArray()[0];
       if (srow?.summary) area_summary = { area, summary: srow.summary as string, updated_at: (srow.summary_updated_at as string | null) ?? null };
     }
   }
   const partial: string[] = [];
-  const general = wholeArea(deps.sql, input, null, GENERAL_ALL_BUDGET_TOKENS);
-  if (general || input.type) add("general", general);
+  const general = wholeArea(deps.sql, input, null, GENERAL_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, staleDays);
+  if (general || input.type) add("general", "general", general);
   else {
-    const prefs = wholeArea(deps.sql, { ...input, type: "preference" }, null, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES);
-    if (prefs) add("general preferences", prefs);
+    const prefs = wholeArea(deps.sql, { ...input, types: ["preference", "avoid"] }, null, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES, staleDays);
+    if (prefs) add("general preferences", "general_prefs", prefs);
     else {
-      const some = preferencesThatFit(deps.sql, input, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES);
-      for (const m of some.rows) if (!seen.has(m.id)) { seen.add(m.id); results.push(m); }
+      const some = preferencesThatFit(deps.sql, input, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES, staleDays);
+      for (const m of some.rows) if (!seen.has(m.id)) { seen.add(m.id); results.push(attachWhy(m, "general_prefs")); }
       partial.push(`general preferences: ${some.rows.length} of ${some.total} (confirmed first, then newest)`);
     }
   }
-  return { mode: found.mode, ...("judged" in found ? { judged: true } : {}), ...(area ? { area } : {}), ...(area_summary ? { area_summary } : {}), complete, ...(partial.length ? { partial } : {}), results };
+  return {
+    mode: found.mode,
+    ...("judged" in found ? { judged: true } : {}),
+    ...(area ? { area } : {}),
+    ...(area_summary ? { area_summary } : {}),
+    complete,
+    ...(partial.length ? { partial } : {}),
+    ...(input.explain ? { total_est_tokens: results.reduce((n, r) => n + ((r as RecallHit).why?.est_tokens ?? 0), 0) } : {}),
+    results,
+  };
 }
 
-function preferencesThatFit(sql: SqlStorage, input: { status?: string }, budgetTokens: number, maxRows: number): { rows: Memory[]; total: number } {
-  const w = `${input.status ? "status = ?" : "status IN ('active','proposed')"} AND area IS NULL AND type = 'preference'`;
+function preferencesThatFit(sql: SqlStorage, input: { status?: string }, budgetTokens: number, maxRows: number, staleDays: number): { rows: Memory[]; total: number } {
+  const w = `${input.status ? "status = ?" : "status IN ('active','proposed')"} AND area IS NULL AND type IN ('preference','avoid')`;
   const args: unknown[] = input.status ? [input.status] : [];
   const total = Number(sql.exec(`SELECT COUNT(*) AS c FROM memories WHERE ${w}`, ...args).one().c);
   const rows: Memory[] = [];
   let used = 0;
   for (const m of sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY (confirmed_at IS NULL), updated_at DESC LIMIT ?`, ...args, maxRows).toArray() as unknown as Memory[]) {
-    used += JSON.stringify(slimMemory(m)).length;
+    used += JSON.stringify(slimMemory(m, { staleDays })).length;
     if (used > budgetTokens * 4) break;
     rows.push(m);
   }
   return { rows, total };
 }
 
-function wholeArea(sql: SqlStorage, input: { type?: string; status?: string }, area: string | null, budgetTokens: number, maxRows = AREA_ALL_MAX_MEMORIES): Memory[] | null {
+function wholeArea(
+  sql: SqlStorage,
+  input: { type?: string; types?: string[]; status?: string },
+  area: string | null,
+  budgetTokens: number,
+  maxRows = AREA_ALL_MAX_MEMORIES,
+  staleDays = PROJECT_STALE_DAYS,
+): Memory[] | null {
   const where = [input.status ? "status = ?" : "status IN ('active','proposed')", area ? "area = ?" : "area IS NULL"];
   const args: unknown[] = input.status ? [input.status] : [];
   if (area) args.push(area);
-  if (input.type) { where.push("type = ?"); args.push(input.type); }
+  if (input.types?.length) {
+    where.push(`type IN (${input.types.map(() => "?").join(",")})`);
+    args.push(...input.types);
+  } else if (input.type) {
+    where.push("type = ?");
+    args.push(input.type);
+  }
   const w = where.join(" AND ");
   const budget = budgetTokens * 4;
   const stat = sql.exec(`SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(content)), 0) AS n FROM memories WHERE ${w}`, ...args).one();
   if (Number(stat.c) > maxRows || Number(stat.n) > budget) return null;
   const rows = sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY updated_at DESC`, ...args).toArray() as unknown as Memory[];
-  if (rows.reduce((n, m) => n + JSON.stringify(slimMemory(m)).length, 0) > budget) return null;
+  if (rows.reduce((n, m) => n + JSON.stringify(slimMemory(m, { staleDays })).length, 0) > budget) return null;
   const rank = (t: string) => (TYPE_ORDER.includes(t) ? TYPE_ORDER.indexOf(t) : TYPE_ORDER.length);
   return rows.sort((a, b) => rank(a.type) - rank(b.type));
 }
@@ -165,21 +228,31 @@ export async function searchMemories(
     const ids = [...new Set([...loose, ...[...keyword.keys()].filter(eligible)])].slice(0, CLEF_MAX);
     const relevance = await judgeRelevance(deps.env, query, ids.map((id) => rows.get(id)!));
     if (relevance) {
-      const hits: RecallHit[] = ids.filter((id) => relevance.get(id)! >= CLEF_MIN_RELEVANCE)
-        .sort((a, b) => relevance.get(b)! - relevance.get(a)!)
+      const scoredHits: RecallHit[] = ids.filter((id) => relevance.get(id)! >= CLEF_MIN_RELEVANCE)
         .map((id) => {
           const m = rows.get(id)!, p = relevance.get(id)!;
+          const penalty = outcomePenalty(m.helpful_count, m.harmful_count);
+          const adjusted = Math.max(0, p - penalty);
           const matched: RecallHit["matched"] = [];
           if ((sims.get(id) ?? 0) >= MIN_SEMANTIC_SIM) matched.push("semantic");
           if (keyword.has(id)) matched.push("keyword");
           const similarity = sims.has(id) ? Number(sims.get(id)!.toFixed(4)) : undefined;
-          return { ...m, matched, similarity, relevance: Number(p.toFixed(4)), score: Number(p.toFixed(4)) };
-        }).slice(0, limit);
-      return { mode: semanticOk ? "hybrid" : "keyword-only", judged: true, area: input.area ?? dominantArea(hits), results: hits };
+          const kw = keyword.has(id) ? Number(keyword.get(id)!.toFixed(4)) : undefined;
+          return {
+            ...m, matched, similarity, keyword: kw, relevance: Number(p.toFixed(4)),
+            ...(penalty ? { harmful_penalty: penalty } : {}),
+            score: Number(adjusted.toFixed(4)),
+          };
+        })
+        .sort((a, b) => b.score - a.score);
+      const { selected: hits, reordered } = scoredHits.length > 1
+        ? applyMmr(scoredHits, loadEmbeddings(deps.sql, scoredHits.map((h) => h.id)), { limit })
+        : { selected: scoredHits.slice(0, limit), reordered: false };
+      return { mode: semanticOk ? "hybrid" : "keyword-only", judged: true, mmr: reordered, area: input.area ?? dominantArea(hits), results: hits };
     }
   }
   const semanticSet = new Set(semantic);
-  const candidates: { m: Memory; matched: RecallHit["matched"]; similarity?: number; baseScore: number }[] = [];
+  const candidates: { m: Memory; matched: RecallHit["matched"]; similarity?: number; keyword?: number; penalty: number; baseScore: number }[] = [];
   for (const id of new Set([...semantic, ...keyword.keys()])) {
     if (!eligible(id)) continue;
     const m = rows.get(id)!;
@@ -187,20 +260,30 @@ export async function searchMemories(
     if (semanticSet.has(id)) matched.push("semantic");
     if (keyword.has(id)) matched.push("keyword");
     const similarity = sims.has(id) ? Number(sims.get(id)!.toFixed(4)) : undefined;
+    const kw = keyword.has(id) ? Number(keyword.get(id)!.toFixed(4)) : undefined;
+    const penalty = outcomePenalty(m.helpful_count, m.harmful_count);
     const baseScore = scoreRecallHit({
       similarity: semanticSet.has(id) ? sims.get(id) : undefined, keyword: keyword.get(id),
       status: m.status, updatedAtMs: Date.parse(m.updated_at), inArea: false,
+      helpfulCount: m.helpful_count, harmfulCount: m.harmful_count,
     });
-    candidates.push({ m, matched, similarity, baseScore });
+    candidates.push({ m, matched, similarity, keyword: kw, penalty, baseScore });
   }
   candidates.sort((a, b) => b.baseScore - a.baseScore);
   const area = input.area ?? dominantArea(candidates.slice(0, limit).map((c) => c.m));
-  const hits: RecallHit[] = candidates.map(({ m, matched, similarity, baseScore }) => {
+  const ranked: RecallHit[] = candidates.map(({ m, matched, similarity, keyword: kw, penalty, baseScore }) => {
     const score = area && m.area === area ? baseScore + AREA_BONUS : baseScore;
-    return { ...m, matched, similarity, score: Number(score.toFixed(6)) };
+    return {
+      ...m, matched, similarity, keyword: kw,
+      ...(penalty ? { harmful_penalty: penalty } : {}),
+      score: Number(score.toFixed(6)),
+    };
   });
-  hits.sort((a, b) => b.score - a.score);
-  return { mode: semanticOk ? "hybrid" : "keyword-only", area, results: hits.slice(0, limit) };
+  ranked.sort((a, b) => b.score - a.score);
+  const { selected: hits, reordered } = ranked.length > 1
+    ? applyMmr(ranked, loadEmbeddings(deps.sql, ranked.map((h) => h.id)), { limit })
+    : { selected: ranked.slice(0, limit), reordered: false };
+  return { mode: semanticOk ? "hybrid" : "keyword-only", mmr: reordered, area, results: hits };
 }
 
 export async function judgeRelevance(env: Env, query: string, ms: Memory[]): Promise<Map<string, number> | null> {

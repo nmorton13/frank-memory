@@ -969,12 +969,13 @@ export class MemoryVault extends DurableObject<Env> {
    * preferences, or as many of those as fit); `complete` lists what was included in full ("general" or "general
    * preferences") and `partial` what was cut to fit.
    */
-  async recall(input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean }) {
+  async recall(input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean; explain?: boolean }) {
     return recallMemories({
       sql: this.sql, env: this.env,
       areaDefs: () => this.areaDefs(),
       get: (id) => this.get(id),
       embed: (texts) => this.embed(texts),
+      staleDays: () => this.projectStaleDays(),
     }, input);
   }
 
@@ -991,9 +992,14 @@ export class MemoryVault extends DurableObject<Env> {
     if (filters.area === "general") where.push("area IS NULL");
     else if (filters.area) { where.push("area = ?"); args.push(normalizeArea(filters.area)); }
     if (filters.conflicts) where.push(`status = 'active' AND similar_to IS NOT NULL AND EXISTS (SELECT 1 FROM memories s WHERE s.id = memories.similar_to AND s.status = 'active')`);
+    if (filters.flagged) where.push(`status IN ('active','proposed') AND harmful_count > 0 AND harmful_count * 4 > helpful_count`);
     if (filters.stale) {
-      where.push(`type = 'project' AND status = 'active' AND updated_at < ?`);
-      args.push(new Date(Date.now() - PROJECT_STALE_DAYS * 86_400_000).toISOString());
+      const days = this.projectStaleDays();
+      if (days <= 0) where.push("1 = 0");
+      else {
+        where.push(`type = 'project' AND status = 'active' AND evergreen = 0 AND updated_at < ?`);
+        args.push(new Date(Date.now() - days * 86_400_000).toISOString());
+      }
     }
     const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const total = this.sql.exec(`SELECT COUNT(*) AS n FROM memories ${w}`, ...args).one().n as number;
@@ -1039,6 +1045,52 @@ export class MemoryVault extends DurableObject<Env> {
     this.sql.exec(`UPDATE memories SET confirmed_at = COALESCE(confirmed_at, ?), updated_at = ? WHERE id = ?`, t, t, id);
     this.audit("confirm", id, actor);
     return { ok: true, id, updated_at: t };
+  }
+
+  /** Mark or unmark a memory as evergreen (never flagged as stale). */
+  async setEvergreen(id: string, evergreen: boolean, actor = "ui") {
+    const m = this.get(id);
+    if (!m) return { ok: false, error: "not found" };
+    this.sql.exec(`UPDATE memories SET evergreen = ? WHERE id = ?`, evergreen ? 1 : 0, id);
+    this.audit("set_evergreen", id, actor, { evergreen: !!evergreen });
+    return { ok: true, id, evergreen: !!evergreen };
+  }
+
+  /**
+   * Record outcome feedback on a memory:
+   * - helpful: increments helpful_count; also refreshes updated_at on active project memories so useful state stays fresh.
+   * - harmful: increments harmful_count (weighted 4x vs helpful) and records flagged_reason for Inbox review.
+   * - clear: owner clears harmful flags after reviewing.
+   */
+  async reportOutcome(id: string, signal: "helpful" | "harmful" | "clear", opts: { reason?: string; actor?: string } = {}) {
+    const m = this.get(id);
+    if (!m) return { ok: false, error: "not found" };
+    const actor = opts.actor ?? "agent";
+    if (signal === "clear") {
+      this.sql.exec(`UPDATE memories SET harmful_count = 0, flagged_reason = NULL WHERE id = ?`, id);
+      this.audit("outcome_cleared", id, actor);
+      return { ok: true, id, signal, helpful_count: m.helpful_count, harmful_count: 0 };
+    }
+    if (signal === "helpful") {
+      const nextHelpful = Number(m.helpful_count ?? 0) + 1;
+      const t = now();
+      if (m.type === "project" && m.status === "active") {
+        this.sql.exec(`UPDATE memories SET helpful_count = ?, updated_at = ? WHERE id = ?`, nextHelpful, t, id);
+      } else {
+        this.sql.exec(`UPDATE memories SET helpful_count = ? WHERE id = ?`, nextHelpful, id);
+      }
+      this.audit("outcome_helpful", id, actor, { helpful_count: nextHelpful });
+      return { ok: true, id, signal, helpful_count: nextHelpful, harmful_count: m.harmful_count };
+    }
+    if (signal === "harmful") {
+      const reason = typeof opts.reason === "string" ? opts.reason.trim().slice(0, 300) : "";
+      if (reason && looksLikeSecret(reason)) return { ok: false, error: "Reason looks like a secret/credential; not stored." };
+      const nextHarmful = Number(m.harmful_count ?? 0) + 1;
+      this.sql.exec(`UPDATE memories SET harmful_count = ?, flagged_reason = ? WHERE id = ?`, nextHarmful, reason || m.flagged_reason || null, id);
+      this.audit("outcome_harmful", id, actor, { harmful_count: nextHarmful, ...(reason ? { reason } : {}) });
+      return { ok: true, id, signal, helpful_count: m.helpful_count, harmful_count: nextHarmful, flagged_reason: reason || m.flagged_reason || null };
+    }
+    return { ok: false, error: "signal must be helpful, harmful, or clear" };
   }
 
   /** Resolve an active conflict flagged via `similar_to`: keep this memory, keep the other, or dismiss the flag. */
@@ -1139,8 +1191,13 @@ export class MemoryVault extends DurableObject<Env> {
       if (dup && dup.id !== id) return { ok: false, error: `Identical memory already exists (${dup.id}).`, duplicate_of: dup.id };
     }
     const type = isMemoryType(patch.type) ? patch.type : m.type;
-    this.sql.exec(`UPDATE memories SET content = ?, type = ?, content_hash = ?, updated_at = ? WHERE id = ?`,
-      content, type, hash, now(), id);
+    if (actor === "ui") {
+      this.sql.exec(`UPDATE memories SET content = ?, type = ?, content_hash = ?, harmful_count = 0, flagged_reason = NULL, updated_at = ? WHERE id = ?`,
+        content, type, hash, now(), id);
+    } else {
+      this.sql.exec(`UPDATE memories SET content = ?, type = ?, content_hash = ?, updated_at = ? WHERE id = ?`,
+        content, type, hash, now(), id);
+    }
     this.markAreaSummaryDirty(m.area);
     this.audit("update", id, actor, { type });
     this.labelArea(id, { reset: true });
@@ -1229,12 +1286,37 @@ export class MemoryVault extends DurableObject<Env> {
     const row = this.sql.exec(`SELECT version, content, updated_at, actor FROM guide_history WHERE version = ?`, version).toArray()[0];
     return row ? { ok: true, ...row } : { ok: false, error: "version not found" };
   }
+  private projectStaleDays(): number {
+    const raw = this.sql.exec(`SELECT value FROM settings WHERE key = 'project_stale_days'`).toArray()[0]?.value;
+    const n = raw !== undefined ? parseRetentionDays(raw) : null;
+    return n !== null ? n : PROJECT_STALE_DAYS;
+  }
+  async getProjectStaleDays(): Promise<number> { return this.projectStaleDays(); }
+  async setProjectStaleDays(days: unknown, actor = "ui") {
+    const n = parseRetentionDays(days);
+    if (n === null) return { ok: false, error: "project_stale_days must be a whole number of days from 0 to 3650 (0 = disabled)" };
+    this.sql.exec(`INSERT INTO settings(key, value) VALUES ('project_stale_days', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, String(n));
+    this.audit("set_stale_days", null, actor, { project_stale_days: n });
+    return { ok: true, project_stale_days: n };
+  }
   async getSettings() {
     const counts = Object.fromEntries(this.sql.exec(`SELECT status, COUNT(*) AS n FROM memories GROUP BY status`).toArray().map((r) => [r.status, r.n]));
     const conflicts = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE status = 'active' AND similar_to IS NOT NULL AND EXISTS (SELECT 1 FROM memories s WHERE s.id = memories.similar_to AND s.status = 'active')`).one().n);
-    const stale_projects = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE type = 'project' AND status = 'active' AND updated_at < ?`, new Date(Date.now() - PROJECT_STALE_DAYS * 86_400_000).toISOString()).one().n);
+    const flagged = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE status IN ('active','proposed') AND harmful_count > 0 AND harmful_count * 4 > helpful_count`).one().n);
+    const staleDays = this.projectStaleDays();
+    const stale_projects = staleDays <= 0 ? 0 : Number(this.sql.exec(
+      `SELECT COUNT(*) AS n FROM memories WHERE type = 'project' AND status = 'active' AND evergreen = 0 AND updated_at < ?`,
+      new Date(Date.now() - staleDays * 86_400_000).toISOString(),
+    ).one().n);
     const last = this.sql.exec(`SELECT value FROM settings WHERE key = 'last_cleanup'`).toArray()[0];
-    return { approval_mode: this.approvalMode(), retention: this.retention(), last_cleanup: last ? JSON.parse(last.value as string) : null, counts, conflicts, stale_projects, index: await this.indexStatus() };
+    return {
+      approval_mode: this.approvalMode(),
+      retention: this.retention(),
+      project_stale_days: staleDays,
+      last_cleanup: last ? JSON.parse(last.value as string) : null,
+      counts, conflicts, flagged, stale_projects,
+      index: await this.indexStatus(),
+    };
   }
   private retention(): Retention {
     const out = { ...RETENTION_DEFAULTS };
@@ -1387,11 +1469,85 @@ export class MemoryVault extends DurableObject<Env> {
       ok,
       counts: s.counts,
       conflicts: s.conflicts,
+      flagged: s.flagged,
       stale_projects: s.stale_projects,
       index: s.index,
       queues: { area_jobs, merge_jobs, dirty_summaries },
       last_cleanup: s.last_cleanup,
     };
+  }
+
+  /** Deep vault diagnostics for /api/doctor: background queues, embedding drift, stale summaries, and content debt. */
+  async doctor() {
+    const s = await this.getSettings();
+    const jobStats = (table: "area_jobs" | "merge_jobs", maxAttempts: number) => {
+      const r = this.sql.exec(
+        `SELECT COUNT(*) AS pending, SUM(CASE WHEN attempts > 0 THEN 1 ELSE 0 END) AS failing,
+         SUM(CASE WHEN attempts >= ? THEN 1 ELSE 0 END) AS stuck FROM ${table}`, maxAttempts,
+      ).one();
+      return { pending: Number(r.pending ?? 0), failing: Number(r.failing ?? 0), stuck: Number(r.stuck ?? 0) };
+    };
+    const area_jobs = jobStats("area_jobs", AREA_JOB_MAX_ATTEMPTS);
+    const merge_jobs = jobStats("merge_jobs", MERGE_JOB_MAX_ATTEMPTS);
+    const embedding_drift = Number(this.sql.exec(
+      `SELECT COUNT(*) AS n FROM memories WHERE status IN ('active','proposed') AND (embedding IS NULL OR embedded_hash IS NULL OR embedded_hash != content_hash)`,
+    ).one().n);
+    const dirty_summaries = Number(this.sql.exec(
+      `SELECT COUNT(*) AS n FROM areas a WHERE (a.summary_dirty = 1 OR a.summary IS NULL) AND (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?`,
+      AREA_SUMMARY_MIN_MEMORIES,
+    ).one().n);
+    const ok = s.index.failing === 0 && area_jobs.stuck === 0 && merge_jobs.stuck === 0 && embedding_drift === 0;
+    return {
+      ok,
+      checked_at: now(),
+      index: s.index,
+      area_jobs,
+      merge_jobs,
+      embedding_drift,
+      dirty_summaries,
+      content_debt: {
+        proposed: Number(s.counts.proposed ?? 0),
+        conflicts: s.conflicts,
+        flagged: s.flagged,
+        stale_projects: s.stale_projects,
+      },
+    };
+  }
+
+  /** Safe one-click repairs for /api/doctor/repair. */
+  async repairDoctor(action: "retry_jobs" | "reembed_missing" | "refresh_summaries", actor = "ui") {
+    const t = now();
+    if (action === "retry_jobs") {
+      const idx = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM index_jobs WHERE attempts > 0`).one().n);
+      const area = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM area_jobs WHERE attempts > 0`).one().n);
+      const merge = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM merge_jobs WHERE attempts > 0`).one().n);
+      this.sql.exec(`UPDATE index_jobs SET attempts = 0, next_at = ?, last_error = NULL WHERE attempts > 0`, t);
+      this.sql.exec(`UPDATE area_jobs SET attempts = 0, next_at = ?, last_error = NULL WHERE attempts > 0`, t);
+      this.sql.exec(`UPDATE merge_jobs SET attempts = 0, next_at = ?, last_error = NULL WHERE attempts > 0`, t);
+      this.audit("doctor_repair", null, actor, { action, reset: { index: idx, area, merge } });
+      await this.scheduleAlarm();
+      return { ok: true, action, reset: { index: idx, area, merge } };
+    }
+    if (action === "reembed_missing") {
+      const ids = this.sql.exec(
+        `SELECT id FROM memories WHERE status IN ('active','proposed') AND (embedding IS NULL OR embedded_hash IS NULL OR embedded_hash != content_hash)`,
+      ).toArray().map((r) => r.id as string);
+      this.queueIndex(ids, true);
+      this.audit("doctor_repair", null, actor, { action, queued: ids.length });
+      await this.scheduleAlarm();
+      return { ok: true, action, queued: ids.length };
+    }
+    if (action === "refresh_summaries") {
+      const eligible = this.sql.exec(
+        `SELECT name FROM areas a WHERE (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?`,
+        AREA_SUMMARY_MIN_MEMORIES,
+      ).toArray().map((r) => r.name as string);
+      for (const name of eligible) this.sql.exec(`UPDATE areas SET summary_dirty = 1 WHERE name = ?`, name);
+      this.audit("doctor_repair", null, actor, { action, marked: eligible.length });
+      await this.scheduleAlarm();
+      return { ok: true, action, marked: eligible.length };
+    }
+    return { ok: false, error: "action must be retry_jobs, reembed_missing, or refresh_summaries" };
   }
 }
 

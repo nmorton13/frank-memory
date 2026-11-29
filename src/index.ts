@@ -59,8 +59,14 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
       const r = await vault.setRetention(b.retention && typeof b.retention === "object" ? b.retention : {}, "ui");
       if (!r.ok) return json(r);
     }
+    if (b.project_stale_days !== undefined) {
+      const r = await vault.setProjectStaleDays(b.project_stale_days, "ui");
+      if (!r.ok) return json(r);
+    }
     return json({ ok: true, ...(await vault.getSettings()) });
   }
+  if (p === "/doctor" && m === "GET") return json(await vault.doctor());
+  if (p === "/doctor/repair" && m === "POST") return json(await vault.repairDoctor(String((await body()).action ?? "") as any, "ui"));
   if (p === "/cleanup" && m === "POST") return json(await vault.cleanup("ui"));
   if (p === "/reindex" && m === "POST") return json(await vault.rebuildIndex({ reembed: qp.get("reembed") === "1" }, "ui"));
   if (p === "/memories" && m === "GET")
@@ -69,18 +75,24 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
         type: qp.get("type") || undefined, status: qp.get("status") || undefined, batch_id: qp.get("batch_id") || undefined,
         q: qp.get("q") || undefined, area: qp.get("area") || undefined,
         conflicts: qp.get("conflicts") === "1" || undefined, stale: qp.get("stale") === "1" || undefined,
+        flagged: qp.get("flagged") === "1" || undefined,
       },
       intParam(qp.get("limit"), 100, 1, 500), intParam(qp.get("offset"), 0, 0, 1_000_000)));
   if (p === "/memories" && m === "POST") return json(await vault.remember({ ...(await body()), actor: "ui" }));
   if (p === "/recall" && m === "GET")
     return json(await vault.recall({ query: qp.get("q") ?? "", limit: intParam(qp.get("limit"), 20, 1, 50), type: qp.get("type") || undefined,
-      status: qp.get("status") || undefined, area: qp.get("area") || undefined, complete: qp.get("complete") === "1" }));
+      status: qp.get("status") || undefined, area: qp.get("area") || undefined, complete: qp.get("complete") === "1", explain: qp.get("explain") === "1" }));
   if ((r = p.match(/^\/memories\/([\w-]+)$/))) {
     if (m === "PATCH") return json(await vault.updateMemory(r[1], await body(), "ui"));
     if (m === "DELETE") return json(await vault.deleteMemory(r[1], "ui"));
   }
   if ((r = p.match(/^\/memories\/([\w-]+)\/history$/)) && m === "GET") return json(await vault.getHistory(r[1]));
   if ((r = p.match(/^\/memories\/([\w-]+)\/touch$/)) && m === "POST") return json(await vault.touchMemory(r[1], "ui"));
+  if ((r = p.match(/^\/memories\/([\w-]+)\/evergreen$/)) && m === "POST") return json(await vault.setEvergreen(r[1], Boolean((await body()).evergreen), "ui"));
+  if ((r = p.match(/^\/memories\/([\w-]+)\/outcome$/)) && m === "POST") {
+    const b = await body();
+    return json(await vault.reportOutcome(r[1], String(b.signal ?? "") as any, { reason: typeof b.reason === "string" ? b.reason : undefined, actor: "ui" }));
+  }
   if ((r = p.match(/^\/memories\/([\w-]+)\/conflict$/)) && m === "POST") return json(await vault.resolveConflict(r[1], String((await body()).action ?? "") as any, "ui"));
   if ((r = p.match(/^\/memories\/([\w-]+)\/(approve|reject|forget)$/)) && m === "POST") {
     if (r[2] === "approve") return json(await vault.approve(r[1], "ui", { supersedeSimilar: qp.get("supersede_similar") === "1" }));
