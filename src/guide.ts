@@ -20,6 +20,7 @@ frank-memory is {owner's} self-hosted, durable memory vault, shared across every
 - Recall **once per topic**. Recall again only when the topic changes, new evidence appears, the state is time-sensitive, or {owner} asks.
 - Don't recall for public/general questions, or for facts already in the repo or files you're working in.
 - \`recall\` excludes superseded and rejected items by default. Treat \`proposed\` items as unconfirmed context; mention them as such when relevant.
+- Large areas may return an \`area_summary\` (a background summary of the area's active memories) alongside search hits. Active \`project\` memories untouched for 60+ days carry \`stale: true\`: verify them before relying on them, and supersede them if {owner} shares newer state.
 - If recall finds nothing, try \`list_memories\` with a type filter before you conclude something is absent or create a duplicate.
 
 ## 4. What to save
@@ -67,7 +68,7 @@ Check scope first: a project-specific preference and a general one can coexist. 
 2. Explicit statements over inferences.
 3. Newer source or decision date. (Edit time alone is not evidence of a newer decision.)
 Keep the losing claim as superseded; don't delete it. If an unresolved conflict affects the work, show both and ask.
-A recall result with \`may_conflict_with\` is a possible conflict nobody has settled yet. When it matters to the work, settle it with these rules: supersede the losing memory (\`remember\` the winning wording with \`supersedes\`; this works even when that wording is already stored), or reword both to name their scopes. If you can't tell which is right, ask {owner}.
+A recall result with \`may_conflict_with\` is a possible conflict nobody has settled yet. When it matters to the work, settle it with these rules: supersede the losing memory (\`remember\` the winning wording with \`supersedes\`; this works even when that wording is already stored), or reword both to name their scopes. Use \`get_history\` when you need to see a memory's replacement chain or how a decision evolved. If you can't tell which is right, ask {owner}.
 
 ## 10. Forget
 An explicit forget request authorizes removal within the scope {owner} named. Use \`forget\` (by id, or by an exact phrase; run with \`dry_run: true\` first when using a phrase). This hard-deletes the content and records a content-free exclusion so it won't be re-imported. Report what was removed and any copies you can't reach, such as other hosts' native memory or chat history. Promise only what you verified.

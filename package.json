@@ -8,7 +8,8 @@
     "deploy:dry": "wrangler deploy --dry-run --outdir dist",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:stress": "vitest run test/stress.test.ts"
+    "test:stress": "vitest run test/stress.test.ts",
+    "doctor": "bash scripts/doctor.sh"
   },
   "author": "Nathan Morton",
   "license": "MIT",

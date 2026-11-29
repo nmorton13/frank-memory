@@ -49,7 +49,7 @@ Use frank-memory (MCP server at ${mcp}) as my durable shared memory across agent
 
 ## 3. Start using the vault
 
-Once the tools appear (\`get_operating_guide\`, \`recall\`, \`remember\`, \`propose_memory\`, \`bulk_remember\`, \`list_memories\`, \`forget\`):
+Once the tools appear (\`get_operating_guide\`, \`recall\`, \`remember\`, \`propose_memory\`, \`bulk_remember\`, \`list_memories\`, \`get_history\`, \`forget\`):
 
 1. Call \`get_operating_guide\` and follow it. It is the vault's approved standing guidance.
 2. Run the **first-session import** (section 4).
