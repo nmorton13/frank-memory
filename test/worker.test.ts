@@ -162,7 +162,7 @@ describe("MCP resources, get_history tool, and new dashboard APIs", () => {
     expect(await h1.json()).toMatchObject({ ok: true, conflicts: 0, stale_projects: 0, index: { failing: 0 } });
 
     // Simulate a failing index job: /api/health?strict=1 returns 503.
-    w.h.db.prepare(`INSERT INTO index_jobs(memory_id, seq, reembed, attempts, next_at, last_error) VALUES ('mem_bad', 1, 0, 2, ?, 'boom')`).run(new Date().toISOString());
+    w.h.db.prepare(`INSERT INTO jobs(kind, target_id, seq, reembed, attempts, next_at, last_error) VALUES ('index', 'mem_bad', 1, 0, 2, ?, 'boom')`).run(new Date().toISOString());
     const h2 = await w.api("/health?strict=1");
     expect(h2.status).toBe(503);
     expect(await h2.json()).toMatchObject({ ok: false, index: { failing: 1, last_error: "boom" } });

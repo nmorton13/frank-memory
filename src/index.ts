@@ -73,7 +73,7 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
     return json(await vault.listMemories(
       {
         type: qp.get("type") || undefined, status: qp.get("status") || undefined, batch_id: qp.get("batch_id") || undefined,
-        q: qp.get("q") || undefined, area: qp.get("area") || undefined,
+        q: qp.get("q") || undefined, area: qp.get("area") || undefined, tag: qp.get("tag") || undefined,
         conflicts: qp.get("conflicts") === "1" || undefined, stale: qp.get("stale") === "1" || undefined,
         flagged: qp.get("flagged") === "1" || undefined,
       },

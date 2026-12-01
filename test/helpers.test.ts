@@ -431,3 +431,19 @@ describe("outcome feedback, avoid type & MMR", () => {
     expect(selected.map((x) => x.id)).toEqual(["a1", "b1"]);
   });
 });
+
+describe("entity tags (cross-area links)", () => {
+  it("normalizes concrete tags, rejects generic words, and parses JSON arrays safely", async () => {
+    const { normalizeTag, parseTags, tagsNamedIn } = await import("../src/helpers");
+    expect(normalizeTag("Mac Mini")).toBe("mac-mini");
+    expect(normalizeTag("Cloudflare.com")).toBe("cloudflare");
+    expect(normalizeTag("project")).toBeNull();
+    expect(normalizeTag("a")).toBeNull();
+    expect(parseTags('```json\n["Mac Mini", "Tailscale", "project", "tailscale", "Vitest", "Node", "Extra"]\n```'))
+      .toEqual(["mac-mini", "tailscale", "vitest", "node"]);
+    expect(parseTags("[]")).toEqual([]);
+    expect(parseTags("not json at all")).toBeNull();
+    expect(tagsNamedIn("What runs on my mac mini with tailscale?", ["mac-mini", "tailscale", "docker"]))
+      .toEqual(["mac-mini", "tailscale"]);
+  });
+});

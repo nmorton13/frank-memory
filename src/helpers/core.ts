@@ -223,12 +223,14 @@ export function isFlaggedHarmful(m: { helpful_count?: number | null; harmful_cou
 export function slimMemory(m: {
   id: string; content: string; type: string; status: string; source?: string | null; source_date?: string | null;
   confirmed_at?: string | null; updated_at?: string; supersedes?: string | null; similar_to?: string | null; batch_id?: string | null;
-  similar_status?: string | null; score?: number; area?: string | null;
+  similar_status?: string | null; score?: number; area?: string | null; tags?: string[] | string | null;
   evergreen?: number | boolean | null; helpful_count?: number | null; harmful_count?: number | null; flagged_reason?: string | null;
 }, opts?: { staleDays?: number }): Record<string, unknown> {
   const day = (s?: string | null) => (s ? s.slice(0, 10) : undefined);
   const out: Record<string, unknown> = { id: m.id, type: m.type, status: m.status, content: m.content };
   if (m.area) out.area = m.area;
+  const tags = Array.isArray(m.tags) ? m.tags : (typeof m.tags === "string" && m.tags !== "[]" ? (() => { try { const a = JSON.parse(m.tags); return Array.isArray(a) ? a : []; } catch { return []; } })() : []);
+  if (tags.length) out.tags = tags;
   if (m.source) out.source = m.source;
   if (m.source_date) out.source_date = m.source_date;
   if (m.confirmed_at) out.confirmed = day(m.confirmed_at);

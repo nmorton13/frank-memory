@@ -4,10 +4,12 @@ import {
   applyMmr, AREA_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, AREA_BONUS, AreaDef, areasNamedIn, chunk,
   CLEF_MAX, CLEF_MIN_RELEVANCE, CLEF_MODEL, CLEF_SEMANTIC_CANDIDATES, CLEF_TIMEOUT_MS, conflictQuestion, cosine,
   dominantArea, GENERAL_ALL_BUDGET_TOKENS, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES,
-  keywordStrengths, MIN_SEMANTIC_SIM, normalizeArea, outcomePenalty, PROJECT_STALE_DAYS, relevanceQuestion, resolveArea,
-  sanitizeFtsQuery, scoreRecallHit, slimMemory, TYPE_ORDER, VECTORIZE_TIMEOUT_MS, withTimeout,
+  keywordStrengths, MIN_SEMANTIC_SIM, normalizeArea, outcomePenalty, parseStoredTags, PROJECT_STALE_DAYS,
+  relevanceQuestion, resolveArea, sanitizeFtsQuery, scoreRecallHit, slimMemory, tagsNamedIn, TYPE_ORDER,
+  VECTORIZE_TIMEOUT_MS, withTimeout,
 } from "../helpers";
-import { COLS, FRESH_WINDOW_MS, Memory, RecallHit, RecallWhy } from "./types";
+import { listKnownTags } from "./tagging";
+import { COLS, FRESH_WINDOW_MS, Memory, RecallHit, RecallWhy, TAG_EXPANSION_MAX } from "./types";
 
 export interface RecallDeps {
   sql: SqlStorage;
@@ -183,7 +185,7 @@ export async function searchMemories(
     } catch (e) { console.warn("vectorize query failed:", (e as Error).message); }
     const since = new Date(Date.now() - FRESH_WINDOW_MS).toISOString();
     for (const r of deps.sql.exec(`SELECT id, embedding, content_hash, embedded_hash FROM memories
-        WHERE updated_at >= ? OR id IN (SELECT memory_id FROM index_jobs) LIMIT 2000`, since)) {
+        WHERE updated_at >= ? OR id IN (SELECT target_id FROM jobs WHERE kind = 'index') LIMIT 2000`, since)) {
       const id = r.id as string;
       if (r.embedding && r.embedded_hash === r.content_hash) sims.set(id, cosine(qv[0], new Float32Array(r.embedding as ArrayBuffer)));
       else sims.delete(id);
@@ -225,7 +227,35 @@ export async function searchMemories(
   const keyword = keywordStrengths(keywordRows);
   if (input.judge) {
     const loose = [...sims.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id).filter(eligible).slice(0, CLEF_SEMANTIC_CANDIDATES);
-    const ids = [...new Set([...loose, ...[...keyword.keys()].filter(eligible)])].slice(0, CLEF_MAX);
+    const baseIds = [...new Set([...loose, ...[...keyword.keys()].filter(eligible)])];
+    // 1-hop cross-area tag expansion: pull memories sharing tags named in the query or on the top hits into Clef's pool.
+    const seedTags = new Set<string>(tagsNamedIn(query, listKnownTags(deps.sql, 200)));
+    for (const id of baseIds.slice(0, 5)) {
+      const m = rows.get(id);
+      if (m) for (const t of parseStoredTags(m.tags)) seedTags.add(t);
+    }
+    const tagExpanded = new Set<string>();
+    const tagMatched = new Set<string>();
+    if (seedTags.size) {
+      const tagList = [...seedTags].slice(0, 12);
+      const baseSet = new Set(baseIds);
+      const placeholders = tagList.map(() => "?").join(",");
+      for (const r of deps.sql.exec(
+        `SELECT mt.memory_id AS id, COUNT(*) AS shared, m.area AS area
+         FROM memory_tags mt JOIN memories m ON m.id = mt.memory_id
+         WHERE mt.tag IN (${placeholders}) AND m.status IN ('active','proposed')
+         GROUP BY mt.memory_id
+         ORDER BY (m.area IS NOT ? AND m.area IS NOT NULL) DESC, shared DESC, m.updated_at DESC
+         LIMIT ?`,
+        ...tagList, input.area ?? null, TAG_EXPANSION_MAX + baseSet.size,
+      )) {
+        const id = r.id as string;
+        if (!eligible(id)) continue;
+        tagMatched.add(id);
+        if (!baseSet.has(id) && tagExpanded.size < TAG_EXPANSION_MAX) tagExpanded.add(id);
+      }
+    }
+    const ids = [...baseIds.slice(0, Math.max(0, CLEF_MAX - tagExpanded.size)), ...tagExpanded].slice(0, CLEF_MAX);
     const relevance = await judgeRelevance(deps.env, query, ids.map((id) => rows.get(id)!));
     if (relevance) {
       const scoredHits: RecallHit[] = ids.filter((id) => relevance.get(id)! >= CLEF_MIN_RELEVANCE)
@@ -236,6 +266,7 @@ export async function searchMemories(
           const matched: RecallHit["matched"] = [];
           if ((sims.get(id) ?? 0) >= MIN_SEMANTIC_SIM) matched.push("semantic");
           if (keyword.has(id)) matched.push("keyword");
+          if (tagMatched.has(id)) matched.push("tag");
           const similarity = sims.has(id) ? Number(sims.get(id)!.toFixed(4)) : undefined;
           const kw = keyword.has(id) ? Number(keyword.get(id)!.toFixed(4)) : undefined;
           return {

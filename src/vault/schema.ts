@@ -1,4 +1,4 @@
-// Durable Object SQLite schema and idempotent v1..v13 migrations.
+// Durable Object SQLite schema and idempotent v1..v15 migrations.
 import type { Env } from "../env";
 import { defaultGuide } from "../guide";
 import { collapseVia } from "../helpers";
@@ -47,17 +47,40 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
   if (!cols.includes("embedding")) sql.exec(`ALTER TABLE memories ADD COLUMN embedding BLOB`);
   // v3: near-duplicate link from bulk import.
   if (!cols.includes("similar_to")) sql.exec(`ALTER TABLE memories ADD COLUMN similar_to TEXT`);
-  // v4: durable search-index sync.
-  sql.exec(`CREATE TABLE IF NOT EXISTS index_jobs (memory_id TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 1,
-    reembed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT)`);
-  sql.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_next ON index_jobs(next_at)`);
+  // v4..v14: unified background jobs table (replaces index_jobs, area_jobs, merge_jobs).
+  sql.exec(`CREATE TABLE IF NOT EXISTS jobs (
+    kind TEXT NOT NULL CHECK (kind IN ('index','area','merge','tag')),
+    target_id TEXT NOT NULL,
+    seq INTEGER NOT NULL DEFAULT 1,
+    reembed INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at TEXT NOT NULL,
+    last_error TEXT,
+    PRIMARY KEY (kind, target_id)
+  )`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_due ON jobs(kind, next_at)`);
+  const existingTables = new Set(sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).toArray().map((r) => r.name as string));
+  if (existingTables.has("index_jobs")) {
+    sql.exec(`INSERT OR IGNORE INTO jobs(kind, target_id, seq, reembed, attempts, next_at, last_error)
+      SELECT 'index', memory_id, seq, reembed, attempts, next_at, last_error FROM index_jobs`);
+    sql.exec(`DROP TABLE index_jobs`);
+  }
+  if (existingTables.has("area_jobs")) {
+    sql.exec(`INSERT OR IGNORE INTO jobs(kind, target_id, content_hash, attempts, next_at, last_error)
+      SELECT 'area', memory_id, content_hash, attempts, next_at, last_error FROM area_jobs`);
+    sql.exec(`DROP TABLE area_jobs`);
+  }
+  if (existingTables.has("merge_jobs")) {
+    sql.exec(`INSERT OR IGNORE INTO jobs(kind, target_id, content_hash, attempts, next_at, last_error)
+      SELECT 'merge', memory_id, content_hash, attempts, next_at, last_error FROM merge_jobs`);
+    sql.exec(`DROP TABLE merge_jobs`);
+  }
   // v5: revoked OAuth grants (strongly consistent).
   sql.exec(`CREATE TABLE IF NOT EXISTS revoked_grants (grant_id TEXT PRIMARY KEY, client_id TEXT, revoked_at TEXT NOT NULL)`);
-  // v6: areas + background labeling queue.
+  // v6: areas.
   sql.exec(`CREATE TABLE IF NOT EXISTS areas (name TEXT PRIMARY KEY, aliases TEXT NOT NULL DEFAULT '[]',
     description TEXT NOT NULL DEFAULT '', embedding BLOB, created_by TEXT NOT NULL, created_at TEXT NOT NULL)`);
-  sql.exec(`CREATE TABLE IF NOT EXISTS area_jobs (memory_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT)`);
   const addAreas = !cols.includes("area");
   if (addAreas) {
     sql.exec(`ALTER TABLE memories ADD COLUMN area TEXT`);
@@ -86,8 +109,8 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
   if (!cols.includes("embedded_hash")) {
     sql.exec(`ALTER TABLE memories ADD COLUMN embedded_hash TEXT`);
     sql.exec(`UPDATE memories SET embedded_hash = content_hash WHERE embedding IS NOT NULL`);
-    sql.exec(`INSERT OR IGNORE INTO index_jobs(memory_id, next_at)
-      SELECT id, ? FROM memories WHERE embedding IS NULL AND status != 'rejected'`, now());
+    sql.exec(`INSERT OR IGNORE INTO jobs(kind, target_id, next_at)
+      SELECT 'index', id, ? FROM memories WHERE embedding IS NULL AND status != 'rejected'`, now());
   }
   const t = now();
   sql.exec(`INSERT OR IGNORE INTO settings(key, value) VALUES ('approval_mode', 'review')`);
@@ -96,9 +119,7 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
     sql.exec(`INSERT INTO operating_guide(id, content, version, updated_at) VALUES (1, ?, 1, ?)`, guide, t);
     sql.exec(`INSERT INTO guide_history(version, content, updated_at, actor) VALUES (1, ?, ?, 'system')`, guide, t);
   }
-  // v10: background repeat-merging queue.
-  sql.exec(`CREATE TABLE IF NOT EXISTS merge_jobs (memory_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT)`);
+  // v10: repeat-merging pair dedupe cache.
   sql.exec(`CREATE TABLE IF NOT EXISTS merge_checked (pair TEXT PRIMARY KEY, checked_at TEXT NOT NULL)`);
   // v11: collapse repeated "(via App)" suffixes.
   for (const r of sql.exec(`SELECT id, source FROM memories WHERE source LIKE '%(via %(via %'`).toArray()) {
@@ -167,5 +188,21 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
   if (named.length) {
     for (const r of named) hooks.clearArea(r.id as string);
     hooks.relabelAreas("relabel-named");
+  }
+  // v15: lightweight cross-area entity tags + indexed join table.
+  const curCols = sql.exec(`PRAGMA table_info(memories)`).toArray().map((r) => r.name);
+  const addTags = !curCols.includes("tags");
+  if (addTags) {
+    sql.exec(`ALTER TABLE memories ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'`);
+  }
+  sql.exec(`CREATE TABLE IF NOT EXISTS memory_tags (
+    memory_id TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (memory_id, tag)
+  )`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_memory_tags_tag ON memory_tags(tag)`);
+  if (addTags) {
+    sql.exec(`INSERT OR IGNORE INTO jobs(kind, target_id, content_hash, attempts, next_at)
+      SELECT 'tag', id, content_hash, 0, ? FROM memories WHERE status IN ('active','proposed')`, now());
   }
 }

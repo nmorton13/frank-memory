@@ -407,7 +407,7 @@ describe("background area labeling", () => {
     const h = await withAlpha();
     const m = await h.vault.remember({ content: "the alpha-site banner is teal", ...ui });
     h.db.prepare(`UPDATE memories SET area = 'alpha-site', area_source = 'content' WHERE id = ?`).run(m.id as string);
-    h.db.prepare(`DELETE FROM area_jobs`).run();
+    h.db.prepare(`DELETE FROM jobs WHERE kind = 'area'`).run();
     const again = createVault({ db: h.db });
     expect(areaOf(again, m.id as string)).toBeNull();
     expect(again.areaJobs().map((j) => j.memory_id)).toContain(m.id);
@@ -847,7 +847,7 @@ describe("v4 migration on an existing vault", () => {
     old.state.aiDown = true;
     const missing = await old.vault.remember({ content: "Sam's partner is Alex" });
     // Turn the database back into its pre-v4 shape.
-    old.db.exec(`DROP TABLE index_jobs; ALTER TABLE memories DROP COLUMN embedded_hash;`);
+    old.db.exec(`DROP TABLE jobs; ALTER TABLE memories DROP COLUMN embedded_hash;`);
 
     const h = createVault({ db: old.db });
     expect(h.db.prepare(`SELECT id, embedded_hash = content_hash AS current FROM memories ORDER BY id`).all())
@@ -856,6 +856,28 @@ describe("v4 migration on an existing vault", () => {
     await h.vault.alarm();
     expect(h.vectors.has(missing.id as string)).toBe(true);
     expect(h.jobs()).toEqual([]);
+  });
+
+  it("v14 migration moves legacy index_jobs, area_jobs, and merge_jobs into unified jobs and drops old tables", () => {
+    const old = createVault({ approvalMode: "auto" });
+    old.db.exec(`
+      DROP TABLE jobs;
+      CREATE TABLE index_jobs (memory_id TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 1, reembed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT);
+      CREATE TABLE area_jobs (memory_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT);
+      CREATE TABLE merge_jobs (memory_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL, last_error TEXT);
+      INSERT INTO index_jobs VALUES ('mem_i', 2, 1, 1, '2026-01-01T00:00:00Z', 'idx err');
+      INSERT INTO area_jobs VALUES ('mem_a', 'ha', 2, '2026-01-02T00:00:00Z', 'area err');
+      INSERT INTO merge_jobs VALUES ('mem_m', 'hm', 3, '2026-01-03T00:00:00Z', 'merge err');
+    `);
+    const h = createVault({ db: old.db });
+    const tables = new Set((h.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as { name: string }[]).map((r) => r.name));
+    expect(tables.has("jobs")).toBe(true);
+    expect(tables.has("index_jobs")).toBe(false);
+    expect(tables.has("area_jobs")).toBe(false);
+    expect(tables.has("merge_jobs")).toBe(false);
+    expect(h.jobs()).toEqual([{ memory_id: "mem_i", attempts: 1, last_error: "idx err" }]);
+    expect(h.areaJobs()).toEqual([{ memory_id: "mem_a", attempts: 2, last_error: "area err" }]);
+    expect(h.mergeJobs()).toEqual([{ memory_id: "mem_m", attempts: 3, last_error: "merge err" }]);
   });
 });
 
@@ -1509,7 +1531,7 @@ describe("outcome feedback, evergreen staleness, avoid type, doctor, and recall 
     const m = await h.vault.remember({ content: "Doctor health test memory.", type: "fact", actor: "ui" });
     // Simulate embedding drift + failing job
     h.db.prepare(`UPDATE memories SET embedded_hash = 'stale-hash' WHERE id = ?`).run(m.id);
-    h.db.prepare(`INSERT OR REPLACE INTO index_jobs(memory_id, seq, reembed, attempts, next_at, last_error) VALUES (?, 1, 0, 3, '2026-01-01T00:00:00Z', 'boom')`).run(m.id);
+    h.db.prepare(`INSERT OR REPLACE INTO jobs(kind, target_id, seq, reembed, attempts, next_at, last_error) VALUES ('index', ?, 1, 0, 3, '2026-01-01T00:00:00Z', 'boom')`).run(m.id);
 
     const before = await h.vault.doctor();
     expect(before.ok).toBe(false);
@@ -1539,5 +1561,84 @@ describe("outcome feedback, evergreen staleness, avoid type, doctor, and recall 
     expect(a2).toMatchObject({ type: "avoid", helpful_count: 1, harmful_count: 0, evergreen: 0 });
     expect(p2).toMatchObject({ type: "project", harmful_count: 1, flagged_reason: "Needs check", evergreen: 1 });
     expect((await h2.vault.getSettings()).project_stale_days).toBe(90);
+  });
+});
+
+describe("lightweight cross-area entity tags", () => {
+  it("extracts tags in background, filters by tag, and cleans up memory_tags on delete", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    h.state.tag = (p) => (p.includes("Mac Mini") ? '["Mac Mini", "Tailscale", "project"]' : "[]");
+    const m = await h.vault.remember({ content: "Sam runs Tailscale exit node on the Mac Mini", type: "fact", actor: "ui" });
+    expect(h.tagJobs().map((j) => j.memory_id)).toContain(m.id);
+
+    // First alarm clears area job; next alarm runs tag job (tagging waits until area labeling settles)
+    h.makeAreaJobsDue();
+    await h.vault.alarm();
+    h.makeTagJobsDue();
+    await h.vault.alarm();
+    expect(h.tagJobs()).toEqual([]);
+
+    const saved = await h.vault.getMemory(m.id as string);
+    expect(saved?.tags).toEqual(["mac-mini", "tailscale"]);
+    expect((await h.vault.listMemories({ tag: "Mac Mini" })).memories.map((x) => x.id)).toEqual([m.id]);
+
+    await h.vault.deleteMemory(m.id as string, "ui");
+    expect(h.db.prepare(`SELECT * FROM memory_tags WHERE memory_id = ?`).all(m.id as string)).toEqual([]);
+  });
+
+  it("pulls cross-area 1-hop tag-linked memories into Clef judging pool during recall", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    h.state.tag = (p) => (p.includes("basement box") ? '["mac-mini"]' : "[]");
+
+    // Two memories in different areas that share the entity tag "mac-mini"
+    const inProj = await h.vault.remember({ content: "frank-memory backup script syncs to the basement box nightly", area: "frank-memory", actor: "ui" });
+    const inHome = await h.vault.remember({ content: "Tailscale exit node runs on the basement box", area: "home-network", actor: "ui" });
+    // Force an unrelated embedding on the home-network memory so semantic search won't hit it for a frank-memory query
+    h.makeTagJobsDue();
+    await h.vault.alarm();
+
+    const judgedContents: string[] = [];
+    h.state.clef = (state) => {
+      const out: Record<string, number> = {};
+      for (const [k, text] of Object.entries<string>(state.memories)) {
+        judgedContents.push(text);
+        out[k] = text.includes("basement box") ? 0.92 : 0.05;
+      }
+      return out;
+    };
+
+    // Query names frank-memory (not Tailscale/exit node); inProj matches by keyword, and 1-hop tag "mac-mini" pulls inHome into Clef
+    const res = await h.vault.recall({ query: "frank-memory backup script", complete: true, explain: true });
+    expect(judgedContents).toContain("Tailscale exit node runs on the basement box");
+    const homeHit = res.results.find((r) => r.id === inHome.id) as any;
+    expect(homeHit).toBeDefined();
+    expect(homeHit.matched).toContain("tag");
+    expect(res.results.find((r) => r.id === inProj.id)).toBeDefined();
+  });
+
+  it("preserves tags across backup & restore and accepts older backups without tags", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    h.state.tag = () => '["mac-mini", "tailscale"]';
+    const m = await h.vault.remember({ content: "Mac Mini runs Tailscale.", actor: "ui" });
+    h.makeAreaJobsDue();
+    await h.vault.alarm();
+    h.makeTagJobsDue();
+    await h.vault.alarm();
+
+    const snap = await h.vault.backup();
+    expect(snap.memories.find((x) => x.id === m.id)?.tags).toEqual(["mac-mini", "tailscale"]);
+
+    // Restore with tags intact
+    const h2 = createVault({ approvalMode: "auto" });
+    expect((await h2.vault.restore(snap)).ok).toBe(true);
+    expect((await h2.vault.getMemory(m.id as string))?.tags).toEqual(["mac-mini", "tailscale"]);
+    expect((await h2.vault.listMemories({ tag: "tailscale" })).memories.map((x) => x.id)).toEqual([m.id]);
+
+    // Older v1 backup without tags field still restores cleanly
+    const legacy = JSON.parse(JSON.stringify(snap));
+    delete legacy.memories[0].tags;
+    const h3 = createVault({ approvalMode: "auto" });
+    expect((await h3.vault.restore(legacy)).ok).toBe(true);
+    expect((await h3.vault.getMemory(m.id as string))?.tags).toEqual([]);
   });
 });

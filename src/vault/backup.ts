@@ -1,7 +1,8 @@
 // Reading export (MD/JSON) and full-vault backup & transactional restore.
 import {
-  Backup, BACKUP_FORMAT, BACKUP_VERSION, base64ToBuffer, bufferToBase64, contentHash, parseBackup, TYPE_ORDER,
+  Backup, BACKUP_FORMAT, BACKUP_VERSION, base64ToBuffer, bufferToBase64, contentHash, normalizeTagList, parseBackup, parseStoredTags, TYPE_ORDER,
 } from "../helpers";
+import { writeMemoryTags } from "./tagging";
 import { COLS, EMBED_DIMS, EMBED_MODEL, LOCAL_SETTINGS, Memory, now } from "./types";
 
 export interface BackupDeps {
@@ -43,8 +44,8 @@ export async function backupVault(deps: BackupDeps, opts: { embeddings?: boolean
     guide_history: all(`SELECT version, content, updated_at, actor FROM guide_history ORDER BY id`),
     settings: Object.fromEntries(all(`SELECT key, value FROM settings`).filter((r) => !LOCAL_SETTINGS.includes(r.key)).map((r) => [r.key, r.value])),
     memories: all(`SELECT id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at,
-        similar_to, embedded_hash, embedding, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen FROM memories ORDER BY created_at, id`)
-      .map((m) => ({ ...m, embedding: withEmbeddings && m.embedding ? bufferToBase64(m.embedding) : null })),
+        similar_to, embedded_hash, embedding, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, tags FROM memories ORDER BY created_at, id`)
+      .map((m) => ({ ...m, tags: parseStoredTags(m.tags), embedding: withEmbeddings && m.embedding ? bufferToBase64(m.embedding) : null })),
     exclusions: all(`SELECT id, pattern_hash, description, created_at FROM exclusions ORDER BY created_at, id`),
     batches: all(`SELECT id, source, added, created_at, undone_at FROM batches ORDER BY created_at, id`),
     audit: all(`SELECT action, memory_id, actor, details, timestamp FROM audit ORDER BY id`),
@@ -72,16 +73,19 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
   const restored = { memories: memories.length, exclusions: b.exclusions.length, batches: b.batches.length, audit: b.audit.length, guide_version: b.guide.version };
   try {
     deps.ctx.storage.transactionSync(() => {
-      for (const table of ["memories", "exclusions", "batches", "guide_history", "audit", "index_jobs", "area_jobs", "areas", "merge_jobs", "merge_checked"]) deps.sql.exec(`DELETE FROM ${table}`);
+      for (const table of ["memories", "memory_tags", "exclusions", "batches", "guide_history", "audit", "jobs", "areas", "merge_checked"]) deps.sql.exec(`DELETE FROM ${table}`);
       deps.sql.exec(`DELETE FROM settings WHERE key NOT IN (${LOCAL_SETTINGS.map(() => "?").join(",")})`, ...LOCAL_SETTINGS);
-      for (const m of memories)
+      for (const m of memories) {
+        const tags = normalizeTagList(m.tags);
         deps.sql.exec(`INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at,
             created_at, updated_at, similar_to, embedding, embedded_hash, area, area_source, area_hint,
-            helpful_count, harmful_count, flagged_reason, evergreen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            helpful_count, harmful_count, flagged_reason, evergreen, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           m.id, m.content, m.type, m.status, m.supersedes ?? null, m.source ?? null, m.content_hash, m.batch_id ?? null, m.source_date ?? null,
           m.confirmed_at ?? null, m.created_at, m.updated_at, m.similar_to ?? null, m.embedding, m.embedding ? m.content_hash : null,
           m.area ?? null, m.area_source ?? null, m.area_hint ?? null,
-          Number(m.helpful_count ?? 0), Number(m.harmful_count ?? 0), m.flagged_reason ?? null, m.evergreen ? 1 : 0);
+          Number(m.helpful_count ?? 0), Number(m.harmful_count ?? 0), m.flagged_reason ?? null, m.evergreen ? 1 : 0, JSON.stringify(tags));
+        if (tags.length) writeMemoryTags(deps.sql, m.id, tags);
+      }
       for (const a of b.areas ?? []) {
         const emb = sameModel && a.embedding ? base64ToBuffer(a.embedding) : null;
         deps.sql.exec(`INSERT INTO areas(name, aliases, description, embedding, summary, summary_updated_at, summary_dirty, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,

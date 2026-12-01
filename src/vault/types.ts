@@ -16,10 +16,12 @@ export interface Memory {
   area: string | null; area_source: string | null; area_hint: string | null;
   /** Outcome feedback counters (harmful weighs 4x heavier than helpful) and evergreen flag. */
   helpful_count: number; harmful_count: number; flagged_reason: string | null; evergreen: number;
+  /** Lightweight cross-area entity/topic tags (normalized kebab-case). */
+  tags?: string[];
 }
 export interface RecallWhy {
   bucket: "search" | "area" | "area_prefs" | "general" | "general_prefs";
-  matched?: ("semantic" | "keyword")[];
+  matched?: ("semantic" | "keyword" | "tag")[];
   similarity?: number;
   keyword?: number;
   relevance?: number;
@@ -28,12 +30,12 @@ export interface RecallWhy {
   est_tokens: number;
 }
 export interface RecallHit extends Memory {
-  score: number; matched: ("semantic" | "keyword")[]; similarity?: number; keyword?: number; relevance?: number;
+  score: number; matched: ("semantic" | "keyword" | "tag")[]; similarity?: number; keyword?: number; relevance?: number;
   harmful_penalty?: number; why?: RecallWhy;
 }
-export interface ListFilters { type?: string; status?: string; batch_id?: string; q?: string; area?: string; conflicts?: boolean; stale?: boolean; flagged?: boolean }
+export interface ListFilters { type?: string; status?: string; batch_id?: string; q?: string; area?: string; tag?: string; conflicts?: boolean; stale?: boolean; flagged?: boolean }
 
-export const COLS = "id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, " +
+export const COLS = "id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, tags, " +
   "(SELECT s.content FROM memories s WHERE s.id = memories.similar_to) AS similar_content, " +
   "(SELECT s.status FROM memories s WHERE s.id = memories.similar_to) AS similar_status";
 
@@ -50,6 +52,8 @@ export const INDEX_BATCH = 100;
 export const indexRetryMs = (attempts: number) => Math.min(60_000 * 2 ** Math.max(attempts - 1, 0), 60 * 60_000);
 /** Background area-labeling jobs per alarm, and attempts before one is given up (the memory stays general). */
 export const AREA_JOB_BATCH = 10, AREA_JOB_MAX_ATTEMPTS = 5;
+/** Background entity-tagging jobs per alarm, attempts before giving up, and max 1-hop tag candidates for recall. */
+export const TAG_JOB_BATCH = 10, TAG_JOB_MAX_ATTEMPTS = 5, TAG_EXPANSION_MAX = 10;
 /** Background merge checks per alarm, and attempts before one is given up (both memories stay). */
 export const MERGE_JOB_BATCH = 5, MERGE_JOB_MAX_ATTEMPTS = 5, MERGE_MAX_WAIT_MS = 24 * 60 * 60_000;
 /** Memories the owner confirmed, edited or placed in an area are never merged automatically. */

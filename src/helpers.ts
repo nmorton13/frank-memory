@@ -2,5 +2,6 @@
 export * from "./helpers/core";
 export * from "./helpers/recall";
 export * from "./helpers/areas";
+export * from "./helpers/tags";
 export * from "./helpers/merge";
 export * from "./helpers/backup";

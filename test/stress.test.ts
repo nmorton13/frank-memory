@@ -33,7 +33,7 @@ describe("scale and stress (~840 memories)", () => {
     let runs = 0;
     while (jobs().length > 0 && runs++ < maxAlarms) {
       h.makeAreaJobsDue();
-      h.db.prepare(`UPDATE merge_jobs SET next_at = ?`).run(new Date(0).toISOString());
+      h.db.prepare(`UPDATE jobs SET next_at = ? WHERE kind = 'merge'`).run(new Date(0).toISOString());
       await h.vault.alarm();
     }
     return runs;

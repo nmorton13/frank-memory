@@ -322,6 +322,7 @@ function memHtml(m, mode) {
     (flagged ? '<span class="pill st-rejected">flagged</span>' : '') +
     (isStale(m) ? '<span class="pill st-stale">stale</span>' : '') +
     '<span class="pill area' + (m.area ? '' : ' general') + '" title="Area: ' + esc(m.area || "general") + ' (' + by + '). Click to change." onclick="pickArea(decodeURIComponent(\'' + idEnc + '\'))">' + esc(m.area || "general") + '</span>' +
+    (Array.isArray(m.tags) && m.tags.length ? m.tags.map((t) => '<span class="pill" style="cursor:pointer;opacity:.85" title="Filter by tag #' + esc(t) + '" onclick="filterTag(\'' + encodeURIComponent(t) + '\')">#' + esc(t) + '</span>').join('') : '') +
     '<span class="c" style="flex:1">' + esc(m.content) + '</span></div>' +
     (flagged && m.flagged_reason ? '<div class="sim"><b>Flagged by agent:</b> ' + esc(m.flagged_reason) + '</div>' : '') +
     (m.similar_to && m.status === "proposed" ? '<div class="sim">Similar to an existing memory' + (m.similar_content == null ? ' (since removed)' : ': ' + esc(m.similar_content)) + '</div>' : '') +
@@ -373,9 +374,19 @@ async function loadInbox() {
   kbIndex = -1;
 }
 
+let activeTag = "";
+function filterTag(tagEnc) {
+  activeTag = decodeURIComponent(tagEnc || "");
+  page = 0;
+  $("q").value = "";
+  if (typeof showTab === "function") showTab("memories");
+  loadList();
+}
+
 async function loadList() {
   const q = $("q").value.trim(), t = $("ftype").value, s = $("fstatus").value, a = $("farea").value, agent = $("agentview").checked;
   if (q) {
+    activeTag = "";
     const r = await call("/recall?q=" + encodeURIComponent(q) + "&type=" + t + "&status=" + s + "&area=" + encodeURIComponent(a === "general" ? "" : a) + "&limit=30" + (agent ? "&complete=1&explain=1" : ""));
     render("list", r.results);
     $("pager").innerHTML = "";
@@ -395,9 +406,11 @@ async function loadList() {
       $("recallmeta").innerHTML = r.mode !== "hybrid" ? '<span class="meta">Search mode: ' + esc(r.mode) + '</span>' : "";
     }
   } else {
-    $("recallmeta").innerHTML = "";
+    $("recallmeta").innerHTML = activeTag
+      ? '<div class="row"><span class="pill area">tag: #' + esc(activeTag) + '</span><button class="sm" onclick="filterTag(\'\')">Clear tag</button></div>'
+      : "";
     const offset = page * PAGE_SIZE;
-    const r = await call("/memories?limit=" + PAGE_SIZE + "&offset=" + offset + "&type=" + t + "&status=" + s + "&area=" + encodeURIComponent(a));
+    const r = await call("/memories?limit=" + PAGE_SIZE + "&offset=" + offset + "&type=" + t + "&status=" + s + "&area=" + encodeURIComponent(a) + (activeTag ? "&tag=" + encodeURIComponent(activeTag) : ""));
     const shown = s ? r.memories : r.memories.filter((m) => m.status === "active" || m.status === "proposed");
     render("list", shown);
     const start = r.total ? offset + 1 : 0, end = Math.min(offset + r.memories.length, r.total);
@@ -630,11 +643,12 @@ async function loadDoctor() {
     "Index queue: " + d.index.pending + " pending, " + d.index.failing + " failing",
     "Area jobs: " + d.area_jobs.pending + " pending, " + d.area_jobs.failing + " failing (" + d.area_jobs.stuck + " stuck)",
     "Merge jobs: " + d.merge_jobs.pending + " pending, " + d.merge_jobs.failing + " failing (" + d.merge_jobs.stuck + " stuck)",
+    ...(d.tag_jobs ? ["Tag jobs: " + d.tag_jobs.pending + " pending, " + d.tag_jobs.failing + " failing (" + d.tag_jobs.stuck + " stuck)"] : []),
     "Embedding drift: " + d.embedding_drift + " memories missing/stale embeddings",
     "Area summaries: " + d.dirty_summaries + " needing refresh",
     "Inbox debt: " + d.content_debt.proposed + " proposed, " + d.content_debt.conflicts + " conflicts, " + d.content_debt.flagged + " flagged, " + d.content_debt.stale_projects + " stale",
   ];
-  const anyFailing = d.index.failing > 0 || d.area_jobs.failing > 0 || d.merge_jobs.failing > 0;
+  const anyFailing = d.index.failing > 0 || d.area_jobs.failing > 0 || d.merge_jobs.failing > 0 || (d.tag_jobs && d.tag_jobs.failing > 0);
   $("doctor").innerHTML = '<div class="meta" style="line-height:1.7">' + rows.map(esc).join("<br>") + '</div>' +
     '<div class="row" style="margin-top:.5rem">' +
     (anyFailing ? '<button class="p sm" onclick="repairDoctor(\'retry_jobs\')">Retry failed jobs</button>' : '') +

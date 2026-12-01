@@ -2,20 +2,31 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
 import { defaultGuide } from "./guide";
 import {
-  Backup, AI_TIMEOUT_MS, bestMatch, classifySimilarity, cosine, coerceItems, contentHash, sha256Hex, ImportItem, isMemoryStatus, isMemoryType,
-  looksLikeSecret, MAX_CONTENT_LEN, MAX_GUIDE_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MemoryStatus, MemoryType, metadataProblem, parseRetentionDays, Retention, RETENTION_DEFAULTS, RETENTION_KEYS,
-  retentionCutoff, splitImportText,
-  AREA_ALIAS_SIM, AREA_MIN_MEMORIES, AREA_MODEL, AREA_SUMMARY_MIN_MEMORIES, AreaDef, areaDescriptionPrompt, areaLabelPrompt, areaSummaryPrompt, cleanAreaSummary, PROJECT_STALE_DAYS, SUMMARY_MODEL,
-  fillOwner, namesNoOne, parseQuality, QUALITY_MODEL, QUALITY_TIMEOUT_MS, qualityPrompt,
-  CLEF_MIN_CONFLICT,
-  aliasOf, areaConfirmPrompt, areaPreferencePrompt, chatText, cleanMerged, isNothingMissing, isYes, lostDetails, MERGE_MIN_SIM, MERGE_MODEL, mergeCheckPrompt, mergePrompt, sameFactPrompt, closestArea, normalizeArea, parseAreaNames, pickArea, resolveArea, unitVector, withTimeout,
+  Backup, bestMatch, chatText, classifySimilarity, CLEF_MIN_CONFLICT, coerceItems, contentHash,
+  AREA_SUMMARY_MIN_MEMORIES, fillOwner, ImportItem, isMemoryStatus, isMemoryType, looksLikeSecret,
+  MAX_CONTENT_LEN, MAX_GUIDE_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MemoryStatus, MemoryType,
+  metadataProblem, namesNoOne, normalizeArea, normalizeTag, parseQuality, parseRetentionDays, parseStoredTags, PROJECT_STALE_DAYS,
+  QUALITY_MODEL, QUALITY_TIMEOUT_MS, qualityPrompt, Retention, RETENTION_DEFAULTS, RETENTION_KEYS,
+  retentionCutoff, sha256Hex, splitImportText, unitVector, withTimeout,
 } from "./helpers";
 import {
-  AREA_JOB_BATCH, AREA_JOB_MAX_ATTEMPTS, CLEANUP_EVERY_MS, COLS, EMBED_MODEL, FORGET_PAGE, indexRetryMs,
-  ListFilters, Memory, MERGE_JOB_BATCH, MERGE_JOB_MAX_ATTEMPTS, MERGE_MAX_WAIT_MS, MergeRow, newId, now, PHRASE_MATCH, RecallHit, UNTOUCHED,
+  AREA_JOB_MAX_ATTEMPTS, CLEANUP_EVERY_MS, COLS, EMBED_MODEL, FORGET_PAGE, ListFilters, Memory,
+  MERGE_JOB_MAX_ATTEMPTS, newId, now, PHRASE_MATCH, RecallHit, TAG_JOB_MAX_ATTEMPTS,
 } from "./vault/types";
 import { migrateVault } from "./vault/schema";
+import { countJobs, earliestJobAt, jobStats, resetFailingJobs } from "./vault/jobs";
 import { embedTexts, getIndexStatus, queueIndexJobs, syncIndexJobs } from "./vault/index-sync";
+import { clearMemoryTags, queueTag, tagInBackground } from "./vault/tagging";
+import {
+  areaDefs as listAreaDefs, areaRuns as getAreaRuns, blockedAreas as getBlockedAreas,
+  labelArea as labelMemoryArea, labelAreasInBackground, listAreas as queryAreas,
+  markAreaSummaryDirty as markAreaDirty, mergeArea as doMergeArea, promoteAreas as doPromoteAreas,
+  refreshAreaSummary as doRefreshAreaSummary, refreshAreaTerms as doRefreshAreaTerms,
+  relabelAreas as doRelabelAreas, removeArea as doRemoveArea, setMemoryArea as doSetMemoryArea,
+  summarizeAreas as doSummarizeAreas, unblockArea as doUnblockArea, undoAreaRun as doUndoAreaRun,
+  writeArea as doWriteArea,
+} from "./vault/areas";
+import { listMerges as queryMerges, mergeInBackground, queueMerge as enqueueMerge, undoMerge as doUndoMerge } from "./vault/merge";
 import { judgeConflicts, recallMemories } from "./vault/recall";
 import { backupVault, exportVault, restoreVault } from "./vault/backup";
 
@@ -44,578 +55,53 @@ export class MemoryVault extends DurableObject<Env> {
     });
   }
 
-  // ---------- areas ----------
-  private areaDefs(): AreaDef[] {
-    return this.sql.exec(`SELECT name, aliases FROM areas ORDER BY name`).toArray()
-      .map((r) => ({ name: r.name as string, aliases: JSON.parse(r.aliases as string) as string[] }));
+  // ---------- areas (delegated to ./vault/areas.ts) ----------
+  private areaDeps() {
+    return {
+      sql: this.sql, env: this.env, get: (id: string) => this.get(id), embed: (texts: string[]) => this.embed(texts),
+      audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => this.audit(action, memoryId, actor, details),
+      scheduleAlarm: () => this.scheduleAlarm(),
+    };
   }
+  private areaDefs() { return listAreaDefs(this.sql); }
+  private markAreaSummaryDirty(area: string | null | undefined) { markAreaDirty(this.sql, area); }
+  private writeArea(id: string, area: string | null, source: string | null, hint: string | null) { doWriteArea(this.sql, id, area, source, hint); }
+  private refreshAreaTerms(area: string) { doRefreshAreaTerms(this.sql, area); }
+  private labelArea(id: string, opts?: { explicit?: string | null; areas?: ReturnType<MemoryVault["areaDefs"]>; run?: string; reset?: boolean; skipDirty?: boolean }) {
+    labelMemoryArea(this.areaDeps(), id, opts);
+  }
+  private promoteAreas(run?: string, relabel = false) { doPromoteAreas(this.areaDeps(), run, relabel); }
+  private relabelAreas(run: string) { doRelabelAreas(this.areaDeps(), run); }
+  private summarizeAreas(onlyArea?: string) { return doSummarizeAreas({ sql: this.sql, env: this.env }, onlyArea); }
+  async refreshAreaSummary(name: string, actor = "ui") { return doRefreshAreaSummary(this.areaDeps(), name, actor); }
+  async setMemoryArea(id: string, area: string | null, actor = "ui") { return doSetMemoryArea(this.areaDeps(), id, area, actor); }
+  async mergeArea(from: string, into: string, actor = "ui") { return doMergeArea(this.areaDeps(), from, into, actor); }
+  async removeArea(name: string, actor = "ui") { return doRemoveArea(this.areaDeps(), name, actor); }
+  async removedAreas() { return getBlockedAreas(this.sql); }
+  async unblockArea(name: string, actor = "ui") { return doUnblockArea(this.areaDeps(), name, actor); }
+  async areaRuns(limit = 20) { return getAreaRuns(this.sql, limit); }
+  async undoAreaRun(run: string, actor = "ui") { return doUndoAreaRun(this.areaDeps(), run, actor); }
+  async listAreas() { return queryAreas(this.sql); }
 
-  /** Mark an area's living summary as needing a background refresh. */
-  private markAreaSummaryDirty(area: string | null | undefined) {
-    if (area) this.sql.exec(`UPDATE areas SET summary_dirty = 1 WHERE name = ?`, area);
+  // ---------- merging repeats (delegated to ./vault/merge.ts) ----------
+  private mergeDeps() {
+    return {
+      sql: this.sql, env: this.env,
+      get: (id: string) => this.get(id),
+      findByHash: (hash: string) => this.findByHash(hash),
+      isExcluded: (hash: string) => this.isExcluded(hash),
+      markSuperseded: (oldId: string, byId: string, actor: string) => this.markSuperseded(oldId, byId, actor),
+      labelArea: (id: string, opts?: { run?: string }) => this.labelArea(id, opts),
+      queueIndex: (ids: string[]) => this.queueIndex(ids),
+      syncIndex: (ids?: string[]) => this.syncIndex(ids),
+      indexNow: (ids: string[]) => this.indexNow(ids),
+      judgeConflicts: (pairs: { a: string; b: string }[]) => this.judgeConflicts(pairs),
+      audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => this.audit(action, memoryId, actor, details),
+    };
   }
-
-  /** Set a memory's area and its keyword-search terms (the area's name and aliases). Not an edit: updated_at stays. */
-  private writeArea(id: string, area: string | null, source: string | null, hint: string | null, prevArea?: string | null, skipDirty = false, areas?: AreaDef[]) {
-    const prev = prevArea !== undefined ? prevArea : (this.sql.exec(`SELECT area FROM memories WHERE id = ?`, id).toArray()[0]?.area as string | null | undefined);
-    this.sql.exec(`UPDATE memories SET area = ?, area_source = ?, area_hint = ?, area_terms = ? WHERE id = ?`,
-      area, source, hint, this.areaTerms(area, areas), id);
-    if (!skipDirty && prev !== area) {
-      this.markAreaSummaryDirty(prev);
-      this.markAreaSummaryDirty(area);
-    }
-  }
-  private areaTerms(area: string | null, areas?: AreaDef[]): string | null {
-    if (!area) return null;
-    const aliases = areas
-      ? (areas.find((a) => a.name === area)?.aliases ?? [])
-      : (() => {
-        const r = this.sql.exec(`SELECT aliases FROM areas WHERE name = ?`, area).toArray()[0];
-        return r ? (JSON.parse(r.aliases as string) as string[]) : [];
-      })();
-    return [area, ...aliases].map((t) => t.replace(/-/g, " ")).join(" ");
-  }
-  private refreshAreaTerms(area: string) {
-    this.sql.exec(`UPDATE memories SET area_terms = ? WHERE area = ?`, this.areaTerms(area), area);
-  }
-
-  /** Area names the owner removed: never created again, and treated as "general" when suggested. */
-  private blockedAreas(): string[] {
-    const r = this.sql.exec(`SELECT value FROM settings WHERE key = 'blocked_areas'`).toArray()[0];
-    return r ? (JSON.parse(r.value as string) as string[]) : [];
-  }
-  private setBlockedAreas(names: string[]) {
-    this.sql.exec(`INSERT INTO settings(key, value) VALUES ('blocked_areas', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      JSON.stringify([...new Set(names)].sort()));
-  }
-
-  /**
-   * Label one memory by the area rules (pickArea). An agent's choice sticks until an agent changes it, and the
-   * model's label sticks until the content changes (`reset`). A memory the rules leave
-   * general is queued for background labeling.
-   */
-  private labelArea(id: string, opts: { explicit?: string | null; areas?: AreaDef[]; run?: string; reset?: boolean; skipDirty?: boolean } = {}) {
-    const m = this.sql.exec(`SELECT content, type, source, status, content_hash, supersedes, area, area_source, area_hint,
-        (SELECT o.area FROM memories o WHERE o.id = memories.supersedes) AS inherited FROM memories WHERE id = ?`, id).toArray()[0];
-    if (!m) return;
-    // The owner's choice (or undo) is never changed automatically.
-    if (m.area_source === "owner") { this.sql.exec(`DELETE FROM area_jobs WHERE memory_id = ?`, id); return; }
-    const areas = opts.areas ?? this.areaDefs();
-    const background = !opts.reset && m.area_source === "model";
-    if (background && m.area && !opts.explicit) return;
-    const explicit = opts.explicit ?? (m.area_source === "agent" ? ((m.area ?? m.area_hint) as string | null) : null);
-    let pick: { area: string | null; source: string | null; hint: string | null } = pickArea(
-      m as { content: string; type: string; source: string | null }, { explicit, inherited: m.inherited as string | null }, areas);
-    // The model already looked at this memory: keep its verdict, and use its suggested name once that is an area.
-    if (background && !pick.area && !explicit) {
-      const named = m.area_hint ? resolveArea(m.area_hint as string, areas) : null;
-      pick = named ? { area: named, source: "model", hint: null } : { area: null, source: "model", hint: m.area_hint as string | null };
-    }
-    if (pick.hint && this.blockedAreas().includes(pick.hint)) pick = { ...pick, hint: null };
-    if (pick.area !== m.area || pick.source !== m.area_source || pick.hint !== m.area_hint) {
-      this.writeArea(id, pick.area, pick.source, pick.hint, m.area as string | null, opts.skipDirty);
-      if (pick.area !== m.area) this.audit("area", id, "system", { from: m.area, to: pick.area, by: pick.source, run: opts.run ?? id });
-    }
-    const live = m.status === "active" || m.status === "proposed";
-    if (!pick.area && live && pick.source !== "agent" && pick.source !== "model")
-      this.sql.exec(`INSERT INTO area_jobs(memory_id, content_hash, next_at) VALUES (?, ?, ?)
-        ON CONFLICT(memory_id) DO UPDATE SET content_hash = excluded.content_hash, attempts = 0, next_at = excluded.next_at, last_error = NULL
-        WHERE area_jobs.content_hash != excluded.content_hash`, id, m.content_hash, now());
-    else this.sql.exec(`DELETE FROM area_jobs WHERE memory_id = ?`, id);
-  }
-
-  /** Create an area for each name AREA_MIN_MEMORIES live memories point to, then label general memories again. */
-  private promoteAreas(run = `write-${now()}`, relabel = false) {
-    const ready = this.sql.exec(`SELECT area_hint AS name FROM memories WHERE area IS NULL AND area_hint IS NOT NULL
-        AND status IN ('active','proposed') GROUP BY area_hint HAVING COUNT(*) >= ?`, AREA_MIN_MEMORIES).toArray();
-    if (!ready.length && !relabel) return;
-    const blocked = this.blockedAreas();
-    for (const r of ready) {
-      if (blocked.includes(r.name as string) || this.sql.exec(`SELECT 1 FROM areas WHERE name = ?`, r.name).toArray().length) continue;
-      this.sql.exec(`INSERT INTO areas(name, created_by, created_at) VALUES (?, 'auto', ?)`, r.name, now());
-      this.audit("area_created", null, "system", { name: r.name, run });
-    }
-    const areas = this.areaDefs();
-    for (const r of this.sql.exec(
-      `SELECT id FROM memories WHERE area IS NULL AND (area_source IS NULL OR area_hint IS NOT NULL OR supersedes IS NOT NULL OR instr(lower(coalesce(source, '')), 'repo') > 0)`,
-    ).toArray())
-      this.labelArea(r.id as string, { areas, run, skipDirty: true });
-  }
-
-  /** Label every memory again, e.g. after the areas migration or a restore. */
-  private relabelAreas(run: string) {
-    const areas = this.areaDefs();
-    // Oldest first, so a replacement inherits its predecessor's area.
-    for (const r of this.sql.exec(`SELECT id FROM memories ORDER BY created_at`).toArray()) this.labelArea(r.id as string, { areas, run });
-    this.promoteAreas(run);
-  }
-
-  /**
-   * Label memories the rules left general, in the background (alarm), by asking AREA_MODEL. Not by embedding: on a
-   * real vault that put memories into the closest existing area before their own area existed (HodlJuice into LFKai).
-   * Failures leave the memory general and retry with backoff.
-   */
-  private async labelAreasInBackground(): Promise<boolean> {
-    await this.describeAreas();
-    const jobs = this.sql.exec(
-      `SELECT j.memory_id, j.content_hash, j.attempts FROM area_jobs j LEFT JOIN memories m ON m.id = j.memory_id
-       WHERE j.next_at <= ? ORDER BY (m.type = 'preference'), j.next_at LIMIT ?`,
-      now(), AREA_JOB_BATCH,
-    ).toArray();
-    if (!jobs.length) return false;
-    const areas = this.areaDefs();
-    const vecs = this.areaVectors();
-    const blocked = this.blockedAreas();
-    const run = `background-${now()}`;
-    let changed = false;
-    const touchedAreas = new Set<string>();
-    for (const j of jobs) {
-      const id = j.memory_id as string, hash = j.content_hash as string;
-      const m = this.sql.exec(`SELECT content, type, status, content_hash, area, area_source FROM memories WHERE id = ?`, id).toArray()[0];
-      if (!m || m.content_hash !== hash || m.area || m.area_source === "agent" || m.area_source === "owner" || (m.status !== "active" && m.status !== "proposed")) {
-        this.sql.exec(`DELETE FROM area_jobs WHERE memory_id = ?`, id);
-        continue;
-      }
-      try {
-        const names = await this.askAreaModel(m as { content: string; type: string }, areas);
-        let pick: { area: string | null; hint: string | null; source: string } = { area: null, hint: null, source: "model" };
-        const suggested = names.length === 1 ? normalizeArea(names[0]) : null;
-        const name = suggested && !blocked.includes(suggested) ? suggested : null;
-        if (name) {
-          const direct = resolveArea(name, areas);
-          const learned = direct ? null : await this.learnAlias(name, areas, vecs);
-          const known = direct ?? learned?.area ?? null;
-          if (learned?.added) changed = true;
-          // An existing area only after a second yes/no check. A new name only counts toward creating that area,
-          // and never for a preference.
-          if (known) {
-            if (await this.confirmArea(m as { content: string; type: string }, known)) pick = { area: known, hint: null, source: "model" };
-          } else if (m.type !== "preference") pick = { area: null, hint: name, source: "model" };
-        }
-        // Only if the memory didn't change, and nobody gave it an area, while the model was answering.
-        const cur = this.sql.exec(`SELECT content_hash, area, area_source FROM memories WHERE id = ?`, id).toArray()[0];
-        if (cur && cur.content_hash === hash && !cur.area && cur.area_source !== "agent" && cur.area_source !== "owner") {
-          this.writeArea(id, pick.area, pick.source, pick.hint, null, true, areas);
-          if (pick.area) {
-            touchedAreas.add(pick.area);
-            this.audit("area", id, "system", { from: null, to: pick.area, by: pick.source, run });
-          }
-        }
-        this.sql.exec(`DELETE FROM area_jobs WHERE memory_id = ? AND content_hash = ?`, id, hash);
-      } catch (e) {
-        const attempts = (j.attempts as number) + 1;
-        if (attempts >= AREA_JOB_MAX_ATTEMPTS) {
-          this.sql.exec(`DELETE FROM area_jobs WHERE memory_id = ?`, id);
-          this.audit("area_gave_up", id, "system", { error: (e as Error).message });
-        } else this.sql.exec(`UPDATE area_jobs SET attempts = ?, next_at = ?, last_error = ? WHERE memory_id = ?`,
-          attempts, new Date(Date.now() + indexRetryMs(attempts)).toISOString(), (e as Error).message, id);
-      }
-    }
-    if (touchedAreas.size) {
-      const list = [...touchedAreas];
-      this.sql.exec(`UPDATE areas SET summary_dirty = 1 WHERE name IN (${list.map(() => "?").join(",")})`, ...list);
-    }
-    // New aliases can match general memories by name; new hints can reach AREA_MIN_MEMORIES.
-    this.promoteAreas(run, changed);
-    return true;
-  }
-
-  /** Ask AREA_MODEL which area a memory is about. Throws when the model is unavailable or answers nonsense. */
-  private async askAreaModel(m: { content: string; type: string }, areas: AreaDef[]): Promise<string[]> {
-    const described = this.sql.exec(`SELECT name, description FROM areas ORDER BY name`).toArray() as { name: string; description: string }[];
-    const r = await withTimeout(this.env.AI.run(AREA_MODEL as any, {
-      messages: [{ role: "user", content: areaLabelPrompt(m, described.length ? described : areas.map((a) => ({ name: a.name, description: "" }))) }],
-      max_tokens: 40, temperature: 0,
-    }), AI_TIMEOUT_MS, "area model");
-    const names = parseAreaNames(chatText(r));
-    if (!names) throw new Error("area model gave no usable answer");
-    return names;
-  }
-
-  /** Ask AREA_MODEL to confirm a placement: for a preference, that it applies only in that area. */
-  private async confirmArea(m: { content: string; type: string }, area: string): Promise<boolean> {
-    const a = this.sql.exec(`SELECT name, description FROM areas WHERE name = ?`, area).toArray()[0] as { name: string; description: string };
-    const prompt = m.type === "preference" ? areaPreferencePrompt(m.content, a) : areaConfirmPrompt(m.content, a);
-    const r = await withTimeout(this.env.AI.run(AREA_MODEL as any, {
-      messages: [{ role: "user", content: prompt }], max_tokens: 5, temperature: 0,
-    }), AI_TIMEOUT_MS, "area model");
-    const answer = chatText(r).toLowerCase();
-    if (!/^(yes|no)\b/.test(answer)) throw new Error("area model gave no usable answer");
-    return answer.startsWith("yes");
-  }
-
-  /** A name the model suggests that is really an existing area: record it as an alias and return the area. */
-  private async learnAlias(name: string, areas: AreaDef[], vecs: { name: string; vec: Float32Array }[]): Promise<{ area: string; added: boolean } | null> {
-    let area = aliasOf(name, areas);
-    if (!area && vecs.length) {
-      const v = await this.embed([name.replace(/-/g, " ")]);
-      if (v) area = closestArea(v[0], vecs, AREA_ALIAS_SIM, 0);
-    }
-    if (!area) return null;
-    const def = areas.find((a) => a.name === area)!;
-    const added = !def.aliases.includes(name);
-    if (added) {
-      def.aliases.push(name);
-      this.sql.exec(`UPDATE areas SET aliases = ? WHERE name = ?`, JSON.stringify(def.aliases), area);
-      this.refreshAreaTerms(area);
-      this.audit("area_alias", null, "system", { area, alias: name });
-    }
-    return { area, added };
-  }
-
-  /** Write a one-line description for areas that lack one (AREA_MODEL) and embed it, for matching by embedding. */
-  private async describeAreas() {
-    for (const a of this.sql.exec(`SELECT name, description FROM areas WHERE embedding IS NULL ORDER BY created_at LIMIT 3`).toArray()) {
-      const name = a.name as string;
-      let description = a.description as string;
-      if (!description) {
-        const samples = this.sql.exec(`SELECT content FROM memories WHERE area = ? AND status IN ('active','proposed') ORDER BY updated_at DESC LIMIT 8`, name)
-          .toArray().map((r) => r.content as string);
-        try {
-          const r = await withTimeout(this.env.AI.run(AREA_MODEL as any, {
-            messages: [{ role: "user", content: areaDescriptionPrompt(name, samples) }], max_tokens: 60, temperature: 0,
-          }), AI_TIMEOUT_MS, "area model");
-          description = chatText(r).split("\n")[0].replace(/^["']|["']$/g, "").slice(0, 200);
-        } catch (e) { console.warn("area description failed:", (e as Error).message); }
-        if (!description) continue; // retried on the next alarm
-      }
-      const v = await this.embed([`${name.replace(/-/g, " ")}: ${description}`]);
-      this.sql.exec(`UPDATE areas SET description = ?, embedding = ? WHERE name = ?`, description, v ? new Float32Array(v[0]).buffer : null, name);
-    }
-  }
-
-  private areaVectors(): { name: string; vec: Float32Array }[] {
-    return this.sql.exec(`SELECT name, embedding FROM areas WHERE embedding IS NOT NULL`).toArray()
-      .map((r) => ({ name: r.name as string, vec: new Float32Array(r.embedding as ArrayBuffer) }));
-  }
-
-  /**
-   * Build or refresh living summaries for dirty areas (up to 2 per alarm, or one specific area on demand).
-   * Summaries are returned by agent recall when an area outgrows its whole-area budget, and shown in the dashboard.
-   */
-  private async summarizeAreas(onlyArea?: string): Promise<number> {
-    // Wait until background area labeling settles so bulk imports don't regenerate summaries repeatedly.
-    if (!onlyArea && this.sql.exec(`SELECT 1 FROM area_jobs LIMIT 1`).toArray().length) return 0;
-    const rows = (onlyArea
-      ? this.sql.exec(`SELECT name, description FROM areas WHERE name = ?`, onlyArea).toArray()
-      : this.sql.exec(`SELECT name, description FROM areas WHERE summary_dirty = 1 ORDER BY summary_updated_at IS NOT NULL, summary_updated_at LIMIT 2`).toArray()
-    ) as { name: string; description: string }[];
-    let updated = 0;
-    for (const a of rows) {
-      const mems = this.sql.exec(
-        `SELECT type, content, updated_at FROM memories WHERE area = ? AND status IN ('active','proposed')
-         ORDER BY (status = 'proposed'), (confirmed_at IS NULL), updated_at DESC LIMIT 60`,
-        a.name,
-      ).toArray() as { type: string; content: string; updated_at: string }[];
-      if (mems.length < AREA_SUMMARY_MIN_MEMORIES) {
-        this.sql.exec(`UPDATE areas SET summary = NULL, summary_updated_at = NULL, summary_dirty = 0 WHERE name = ?`, a.name);
-        continue;
-      }
-      try {
-        const r = await withTimeout(this.env.AI.run(SUMMARY_MODEL as any, {
-          messages: [{ role: "user", content: areaSummaryPrompt(a.name, a.description, mems) }],
-          max_tokens: 320, temperature: 0,
-        }), AI_TIMEOUT_MS, "area summary");
-        const summary = cleanAreaSummary(chatText(r));
-        if (!summary) continue;
-        this.sql.exec(`UPDATE areas SET summary = ?, summary_updated_at = ?, summary_dirty = 0 WHERE name = ?`, summary, now(), a.name);
-        updated++;
-      } catch (e) { console.warn("area summary failed:", (e as Error).message); }
-    }
-    return updated;
-  }
-
-  /** Refresh one area's living summary on demand (from the dashboard). */
-  async refreshAreaSummary(name: string, actor = "ui") {
-    const canonical = normalizeArea(name);
-    if (!canonical || !this.sql.exec(`SELECT 1 FROM areas WHERE name = ?`, canonical).toArray().length)
-      return { ok: false, error: "area not found" };
-    this.markAreaSummaryDirty(canonical);
-    const updated = await this.summarizeAreas(canonical);
-    const row = this.sql.exec(`SELECT summary, summary_updated_at FROM areas WHERE name = ?`, canonical).one();
-    this.audit("area_summary_refresh", null, actor, { area: canonical, updated: updated > 0 });
-    return { ok: true, area: canonical, summary: (row.summary as string | null) ?? null, summary_updated_at: (row.summary_updated_at as string | null) ?? null };
-  }
-
-  // ---------- areas: owner actions (dashboard) ----------
-  /** The owner sets a memory's area (null or "general" = no area). A new name creates the area. The choice sticks. */
-  async setMemoryArea(id: string, area: string | null, actor = "ui") {
-    const m = this.get(id);
-    if (!m) return { ok: false, error: "not found" };
-    const general = area === null || area.trim().toLowerCase() === "general";
-    const name = general ? null : normalizeArea(area);
-    if (!general && !name) return { ok: false, error: "that name is too generic or empty for an area" };
-    const target = name ? resolveArea(name, this.areaDefs()) ?? name : null;
-    if (target && !this.sql.exec(`SELECT 1 FROM areas WHERE name = ?`, target).toArray().length) {
-      this.sql.exec(`INSERT INTO areas(name, created_by, created_at) VALUES (?, 'owner', ?)`, target, now());
-      this.setBlockedAreas(this.blockedAreas().filter((b) => b !== target));
-      this.audit("area_created", null, actor, { name: target });
-    }
-    this.writeArea(id, target, "owner", null);
-    this.sql.exec(`DELETE FROM area_jobs WHERE memory_id = ?`, id);
-    this.audit("area", id, actor, { from: m.area, to: target, by: "owner" });
-    await this.scheduleAlarm(); // a new area gets its description
-    return { ok: true, area: target };
-  }
-
-  /**
-   * Move every memory of `from` into `into` and keep `from` (and its aliases) as aliases of `into`, so it is never
-   * created again. Into a new name, this is a rename.
-   */
-  async mergeArea(from: string, into: string, actor = "ui") {
-    const src = normalizeArea(from), dst = normalizeArea(into);
-    const a = src ? this.sql.exec(`SELECT * FROM areas WHERE name = ?`, src).toArray()[0] : undefined;
-    if (!a) return { ok: false, error: `no area named ${from}` };
-    if (!dst) return { ok: false, error: "that name is too generic or empty for an area" };
-    const target = resolveArea(dst, this.areaDefs().filter((d) => d.name !== src)) ?? dst;
-    if (target === src) return { ok: false, error: "that is the same area" };
-    const aliases = [...(JSON.parse(a.aliases as string) as string[]), src!];
-    const existing = this.sql.exec(`SELECT aliases FROM areas WHERE name = ?`, target).toArray()[0];
-    if (existing) {
-      const merged = [...new Set([...(JSON.parse(existing.aliases as string) as string[]), ...aliases])].filter((x) => x !== target);
-      this.sql.exec(`UPDATE areas SET aliases = ? WHERE name = ?`, JSON.stringify(merged), target);
-    } else {
-      // A rename keeps the description and its embedding.
-      this.sql.exec(`INSERT INTO areas(name, aliases, description, embedding, created_by, created_at) VALUES (?, ?, ?, ?, 'owner', ?)`,
-        target, JSON.stringify(aliases.filter((x) => x !== target)), a.description, a.embedding, now());
-    }
-    const moved = this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE area = ?`, src).one().n as number;
-    this.sql.exec(`UPDATE memories SET area = ? WHERE area = ?`, target, src);
-    this.sql.exec(`DELETE FROM areas WHERE name = ?`, src);
-    this.setBlockedAreas(this.blockedAreas().filter((b) => b !== target));
-    this.refreshAreaTerms(target);
-    this.audit(existing ? "area_merge" : "area_rename", null, actor, { from: src, into: target, memories: moved });
-    return { ok: true, into: target, memories: moved, renamed: !existing };
-  }
-
-  /** Remove an area: its memories become general (and are labeled again), and the name is never created again. */
-  async removeArea(name: string, actor = "ui") {
-    const n = normalizeArea(name);
-    if (!n || !this.sql.exec(`SELECT 1 FROM areas WHERE name = ?`, n).toArray().length) return { ok: false, error: `no area named ${name}` };
-    const ids = this.sql.exec(`SELECT id FROM memories WHERE area = ?`, n).toArray().map((r) => r.id as string);
-    this.sql.exec(`DELETE FROM areas WHERE name = ?`, n);
-    this.setBlockedAreas([...this.blockedAreas(), n]);
-    for (const id of ids) this.writeArea(id, null, null, null);
-    const areas = this.areaDefs();
-    for (const id of ids) this.labelArea(id, { areas, run: `remove-${n}` });
-    this.audit("area_removed", null, actor, { name: n, memories: ids.length });
-    await this.scheduleAlarm();
-    return { ok: true, memories: ids.length };
-  }
-
-  async removedAreas() { return this.blockedAreas(); }
-
-  /** Allow a removed area name to be created again: general memories are labeled afresh, so it can come back. */
-  async unblockArea(name: string, actor = "ui") {
-    const n = normalizeArea(name);
-    this.setBlockedAreas(this.blockedAreas().filter((b) => b !== n));
-    for (const r of this.sql.exec(`SELECT id FROM memories WHERE area IS NULL AND (area_source IS NULL OR area_source = 'model')`).toArray())
-      this.writeArea(r.id as string, null, null, null);
-    this.relabelAreas(`unblock-${n}`);
-    this.audit("area_unblocked", null, actor, { name: n });
-    await this.scheduleAlarm();
-    return { ok: true };
-  }
-
-  /** Recent automatic labeling runs (from the audit log), newest first. */
-  async areaRuns(limit = 20) {
-    return this.sql.exec(`SELECT json_extract(details, '$.run') AS run, COUNT(*) AS changes, MIN(timestamp) AS started, MAX(timestamp) AS finished,
-        SUM(json_extract(details, '$.undone') IS NOT NULL) AS undone
-      FROM audit WHERE action = 'area' AND actor = 'system' AND json_extract(details, '$.run') IS NOT NULL
-      GROUP BY run ORDER BY finished DESC LIMIT ?`, limit).toArray();
-  }
-
-  /**
-   * Undo an automatic labeling run: each memory it changed goes back to its earlier area, unless it changed again
-   * since. The restored labels count as the owner's, so they stick.
-   */
-  async undoAreaRun(run: string, actor = "ui") {
-    const rows = this.sql.exec(`SELECT id, memory_id, details FROM audit WHERE action = 'area' AND actor = 'system'
-        AND json_extract(details, '$.run') = ? AND json_extract(details, '$.undone') IS NULL ORDER BY id DESC`, run).toArray();
-    let restored = 0;
-    for (const r of rows) {
-      const d = JSON.parse(r.details as string) as { from: string | null; to: string | null };
-      const m = this.get(r.memory_id as string);
-      if (m && m.area === d.to) {
-        const back = d.from && this.sql.exec(`SELECT 1 FROM areas WHERE name = ?`, d.from).toArray().length ? d.from : null;
-        this.writeArea(m.id, back, "owner", null);
-        this.sql.exec(`DELETE FROM area_jobs WHERE memory_id = ?`, m.id);
-        restored++;
-      }
-      this.sql.exec(`UPDATE audit SET details = json_set(details, '$.undone', ?) WHERE id = ?`, now(), r.id);
-    }
-    this.audit("area_undo", null, actor, { run, restored });
-    return { ok: true, restored };
-  }
-
-  async listAreas() {
-    return this.sql.exec(`SELECT a.name, a.aliases, a.description, a.summary, a.summary_updated_at, a.summary_dirty, a.created_by, a.created_at,
-        (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) AS memories
-      FROM areas a ORDER BY a.name`).toArray()
-      .map((r) => ({
-        name: r.name as string, aliases: JSON.parse(r.aliases as string) as string[], description: r.description as string,
-        summary: (r.summary as string | null) ?? null, summary_updated_at: (r.summary_updated_at as string | null) ?? null,
-        summary_dirty: Boolean(r.summary_dirty),
-        created_by: r.created_by as string, created_at: r.created_at as string, memories: r.memories as number,
-      }));
-  }
-
-  // ---------- merging repeats ----------
-  /** Queue an active memory to be checked, in the background, for a repeat of another one. */
-  private queueMerge(id: string) {
-    this.sql.exec(`INSERT INTO merge_jobs(memory_id, content_hash, next_at) SELECT id, content_hash, ? FROM memories WHERE id = ? AND status = 'active'
-      ON CONFLICT(memory_id) DO UPDATE SET content_hash = excluded.content_hash, attempts = 0, next_at = excluded.next_at, last_error = NULL`, now(), id);
-  }
-
-  private mergeRow(id: string): MergeRow | null {
-    return (this.sql.exec(`SELECT id, content, type, area, source_date, created_at, supersedes, content_hash, embedded_hash, embedding
-      FROM memories WHERE id = ? AND status = 'active' AND ${UNTOUCHED}`, id).toArray()[0] as unknown as MergeRow) ?? null;
-  }
-
-  /** The most similar other active memory of the same type and area, if it is close enough to be a repeat. */
-  private closestRepeat(m: MergeRow): MergeRow | null {
-    const vec = new Float32Array(m.embedding!);
-    let best: { row: MergeRow; sim: number } | null = null;
-    for (const r of this.sql.exec(`SELECT id, content, type, area, source_date, created_at, supersedes, content_hash, embedded_hash, embedding
-        FROM memories WHERE status = 'active' AND type = ? AND area IS ? AND id != ? AND embedding IS NOT NULL AND embedded_hash = content_hash
-        AND ${UNTOUCHED} AND id NOT IN (SELECT memory_id FROM area_jobs)`, m.type, m.area, m.id)) {
-      const sim = cosine(vec, new Float32Array(r.embedding as ArrayBuffer));
-      if (sim >= MERGE_MIN_SIM && (!best || sim > best.sim)) best = { row: r as unknown as MergeRow, sim };
-    }
-    return best?.row ?? null;
-  }
-
-  /**
-   * Check queued memories for repeats (alarm) and replace each repeat pair with one memory, keeping both in history.
-   * MERGE_MODEL decides and writes; a merge that loses a detail or fails the final check leaves both memories as they are.
-   */
-  private async mergeInBackground() {
-    const jobs = this.sql.exec(`SELECT memory_id, content_hash, attempts FROM merge_jobs WHERE next_at <= ? ORDER BY next_at LIMIT ?`,
-      now(), MERGE_JOB_BATCH).toArray();
-    if (!jobs.length) return;
-    const run = `merge-${now()}`;
-    const changed: string[] = [];
-    for (const j of jobs) {
-      const id = j.memory_id as string, hash = j.content_hash as string;
-      const done = () => this.sql.exec(`DELETE FROM merge_jobs WHERE memory_id = ? AND content_hash = ?`, id, hash);
-      const m = this.mergeRow(id);
-      if (!m || m.content_hash !== hash) { done(); continue; }
-      // Wait (without counting it as a failure, for up to a day) until the memory is embedded and its area is
-      // settled, so it is compared within the right area.
-      if (m.embedded_hash !== m.content_hash || this.sql.exec(`SELECT 1 FROM area_jobs WHERE memory_id = ?`, id).toArray().length) {
-        if (Date.now() - Date.parse(m.created_at) > MERGE_MAX_WAIT_MS) done();
-        else this.sql.exec(`UPDATE merge_jobs SET next_at = ?, last_error = ? WHERE memory_id = ?`,
-          new Date(Date.now() + 60_000).toISOString(), "waiting for its embedding or area", id);
-        continue;
-      }
-      const other = this.closestRepeat(m);
-      const pair = other && [m.content_hash, other.content_hash].sort().join(":");
-      if (!other || this.sql.exec(`SELECT 1 FROM merge_checked WHERE pair = ?`, pair).toArray().length) { done(); continue; }
-      try {
-        const content = await this.askMerge(m, other);
-        const mergedHash = content === null ? null : await contentHash(content);
-        // Only if neither memory changed while the model was answering.
-        const a = this.mergeRow(m.id), b = this.mergeRow(other.id);
-        if (content !== null && a?.content_hash === m.content_hash && b?.content_hash === other.content_hash)
-          changed.push(...this.applyMerge(a, b, content, mergedHash!, run));
-        this.sql.exec(`INSERT OR IGNORE INTO merge_checked(pair, checked_at) VALUES (?, ?)`, pair, now());
-        done();
-      } catch (e) { this.retryMerge(id, j.attempts as number, (e as Error).message); }
-    }
-    if (changed.length) await this.syncIndex(changed);
-  }
-
-  private retryMerge(id: string, attempts: number, error: string) {
-    if (attempts + 1 >= MERGE_JOB_MAX_ATTEMPTS) {
-      this.sql.exec(`DELETE FROM merge_jobs WHERE memory_id = ?`, id);
-      this.audit("merge_gave_up", id, "system", { error });
-    } else this.sql.exec(`UPDATE merge_jobs SET attempts = ?, next_at = ?, last_error = ? WHERE memory_id = ?`,
-      attempts + 1, new Date(Date.now() + indexRetryMs(attempts + 1)).toISOString(), error, id);
-  }
-
-  /** Ask MERGE_MODEL whether two memories repeat one fact, and for the memory that replaces both (null: keep both). */
-  private async askMerge(a: MergeRow, b: MergeRow): Promise<string | null> {
-    const ask = async (content: string, max: number) => chatText(await withTimeout(this.env.AI.run(MERGE_MODEL as any, {
-      messages: [{ role: "user", content }], max_tokens: max, temperature: 0,
-    }), AI_TIMEOUT_MS, "merge model"));
-    const same = await ask(sameFactPrompt(a.type, a.content, b.content), 5);
-    if (!same) throw new Error("merge model gave no answer");
-    if (!isYes(same)) return null;
-    // Second lock: never merge two versions of a fact that changed. Without Clef, Llama's answer decides alone.
-    const conflict = await this.judgeConflicts([{ a: a.content, b: b.content }]);
-    if (conflict && conflict[0] >= CLEF_MIN_CONFLICT) {
-      this.audit("merge_refused", b.id, "system", { with: a.id, reason: "contradiction", conflict: Number(conflict[0].toFixed(4)) });
-      return null;
-    }
-    // The fuller memory as it is, if it already holds everything; otherwise a merged one.
-    const [short, long] = a.content.length <= b.content.length ? [a, b] : [b, a];
-    if (!lostDetails(short.content, long.content).length && isNothingMissing(await ask(mergeCheckPrompt(a.content, b.content, long.content), 600)))
-      return long.content;
-    const merged = cleanMerged(await ask(mergePrompt(a.content, b.content), 600));
-    if (!merged || merged.length > MAX_CONTENT_LEN || looksLikeSecret(merged)) return null;
-    if (lostDetails(a.content, merged).length || lostDetails(b.content, merged).length) return null;
-    return isNothingMissing(await ask(mergeCheckPrompt(a.content, b.content, merged), 600)) ? merged : null;
-  }
-
-  /** Replace two repeats with one: the fuller memory as it is, or a new merged one. Returns the ids to re-index. */
-  private applyMerge(a: MergeRow, b: MergeRow, content: string, hash: string, run: string): string[] {
-    const kept = content === a.content ? a : content === b.content ? b : null;
-    if (kept) {
-      const other = kept === a ? b : a;
-      if (!kept.supersedes) this.sql.exec(`UPDATE memories SET supersedes = ? WHERE id = ?`, other.id, kept.id);
-      this.markSuperseded(other.id, kept.id, "system");
-      this.audit("merge", kept.id, "system", { run, into: kept.id, from: [other.id], kept: true });
-      return [other.id];
-    }
-    if (this.findByHash(hash) || this.isExcluded(hash)) return [];
-    const [older, newer] = a.created_at <= b.created_at ? [a, b] : [b, a];
-    const id = newId(); const t = now();
-    const sourceDate = [a.source_date, b.source_date].filter(Boolean).sort().pop() ?? null;
-    // It replaces the older one (so it keeps that one's area, which both share) and retires the newer one too.
-    this.sql.exec(`INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at)
-      VALUES (?, ?, ?, 'active', ?, ?, ?, NULL, ?, NULL, ?, ?)`, id, content, a.type, older.id, `merged from ${older.id} and ${newer.id}`, hash, sourceDate, t, t);
-    this.markSuperseded(older.id, id, "system");
-    this.markSuperseded(newer.id, id, "system");
-    this.labelArea(id, { run });
-    this.audit("merge", id, "system", { run, into: id, from: [older.id, newer.id] });
-    this.queueIndex([id]);
-    // The merged memory may repeat a third one.
-    this.queueMerge(id);
-    return [id, older.id, newer.id];
-  }
-
-  /** Recent automatic merges, newest first, with the memories involved. */
-  async listMerges(limit = 20) {
-    const text = (id: string) => (this.sql.exec(`SELECT content FROM memories WHERE id = ?`, id).toArray()[0]?.content as string | undefined) ?? null;
-    return this.sql.exec(`SELECT id, details, timestamp FROM audit WHERE action = 'merge' ORDER BY id DESC LIMIT ?`, limit).toArray().map((r) => {
-      const d = JSON.parse(r.details as string) as { into: string; from: string[]; kept?: boolean; undone?: string };
-      return {
-        id: r.id as number, at: r.timestamp as string, kept: !!d.kept, undone: d.undone ?? null,
-        into: { id: d.into, content: text(d.into) }, from: d.from.map((id) => ({ id, content: text(id) })),
-      };
-    });
-  }
-
-  /**
-   * Undo an automatic merge: the replaced memories become active again and a merged memory is removed, unless any of
-   * them changed since. The pair stays checked, so it isn't merged again.
-   */
-  async undoMerge(mergeId: number, actor = "ui") {
-    const r = this.sql.exec(`SELECT details FROM audit WHERE id = ? AND action = 'merge'`, mergeId).toArray()[0];
-    if (!r) return { ok: false, error: "merge not found" };
-    const d = JSON.parse(r.details as string) as { into: string; from: string[]; kept?: boolean; undone?: string };
-    if (d.undone) return { ok: false, error: "this merge was already undone" };
-    if (this.get(d.into)?.status !== "active" || d.from.some((id) => this.get(id)?.status !== "superseded"))
-      return { ok: false, error: "these memories changed after the merge, so it can't be undone automatically" };
-    const t = now();
-    for (const id of d.from) this.sql.exec(`UPDATE memories SET status = 'active', updated_at = ? WHERE id = ?`, t, id);
-    if (d.kept) this.sql.exec(`UPDATE memories SET supersedes = NULL WHERE id = ? AND supersedes IN (${d.from.map(() => "?").join(",")})`, d.into, ...d.from);
-    else this.sql.exec(`DELETE FROM memories WHERE id = ?`, d.into);
-    this.sql.exec(`DELETE FROM merge_jobs WHERE memory_id = ?`, d.into);
-    this.sql.exec(`UPDATE audit SET details = json_set(details, '$.undone', ?) WHERE id = ?`, t, mergeId);
-    this.audit("merge_undo", d.into, actor, { merge: mergeId, restored: d.from });
-    return { ok: true, restored: d.from.length, ...(await this.indexNow([d.into, ...d.from])) };
-  }
+  private queueMerge(id: string) { enqueueMerge(this.sql, id); }
+  async listMerges(limit = 20) { return queryMerges(this.sql, limit); }
+  async undoMerge(mergeId: number, actor = "ui") { return doUndoMerge(this.mergeDeps(), mergeId, actor); }
 
   // ---------- internals ----------
   /** Automatic merges not undone, from the audit log (so ones older than its retention are unknown). */
@@ -628,8 +114,12 @@ export class MemoryVault extends DurableObject<Env> {
     this.sql.exec(`INSERT INTO audit(action, memory_id, actor, details, timestamp) VALUES (?, ?, ?, ?, ?)`,
       action, memoryId, actor, details === undefined ? null : JSON.stringify(details), now());
   }
+  private hydrate(r: Record<string, unknown> | undefined): Memory | null {
+    if (!r) return null;
+    return { ...(r as unknown as Memory), tags: parseStoredTags(r.tags) };
+  }
   private get(id: string): Memory | null {
-    return (this.sql.exec(`SELECT ${COLS} FROM memories WHERE id = ?`, id).toArray()[0] as unknown as Memory) ?? null;
+    return this.hydrate(this.sql.exec(`SELECT ${COLS} FROM memories WHERE id = ?`, id).toArray()[0]);
   }
   private isExcluded(hash: string) {
     return this.sql.exec(`SELECT 1 FROM exclusions WHERE pattern_hash = ? LIMIT 1`, hash).toArray().length > 0;
@@ -655,15 +145,16 @@ export class MemoryVault extends DurableObject<Env> {
       : { indexed: r.indexed };
   }
 
-  /** Alarm at the earlier of the next daily cleanup and the next due index, area, merge or summary job. */
+  /** Alarm at the earlier of the next daily cleanup and the next due job or summary refresh. */
   private async scheduleAlarm() {
     const cleanupAt = this.nextCleanupAt();
     const soon = new Date(Date.now() + 60_000).toISOString();
-    const jobAt = this.sql.exec(`SELECT MIN(t) AS t FROM (SELECT MIN(next_at) AS t FROM index_jobs UNION ALL SELECT MIN(next_at) FROM area_jobs
-        UNION ALL SELECT MIN(next_at) FROM merge_jobs
-        UNION ALL SELECT CASE WHEN EXISTS (SELECT 1 FROM areas WHERE embedding IS NULL) THEN ? END
+    const nextJob = earliestJobAt(this.sql);
+    const areaWork = this.sql.exec(`SELECT MIN(t) AS t FROM (
+        SELECT CASE WHEN EXISTS (SELECT 1 FROM areas WHERE embedding IS NULL) THEN ? END AS t
         UNION ALL SELECT CASE WHEN EXISTS (SELECT 1 FROM areas a WHERE a.summary_dirty = 1 AND (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?) THEN ? END)`,
       soon, AREA_SUMMARY_MIN_MEMORIES, soon).one().t as string | null;
+    const jobAt = nextJob && areaWork ? (nextJob < areaWork ? nextJob : areaWork) : (nextJob ?? areaWork);
     const at = jobAt ? Math.min(cleanupAt, Math.max(Date.parse(jobAt), Date.now() + 1000)) : cleanupAt;
     const cur = await this.ctx.storage.getAlarm();
     if (cur === null || at < cur) await this.ctx.storage.setAlarm(at);
@@ -767,6 +258,7 @@ export class MemoryVault extends DurableObject<Env> {
     if (supersedes && status === "active") this.markSuperseded(supersedes, id, actor);
     this.audit("remember", id, actor, { type, status, supersedes });
     this.labelArea(id, { explicit: input.area });
+    queueTag(this.sql, id, hash);
     this.queueMerge(id);
     this.promoteAreas();
     const area = this.get(id)?.area ?? null;
@@ -887,6 +379,7 @@ export class MemoryVault extends DurableObject<Env> {
         vecs ? new Float32Array(vecs[i]).buffer : null, vecs ? c.hash : null);
       if (similarTo) review.push({ id, similar_to: similarTo, similarity });
       this.labelArea(id, { areas, run: batchId });
+      queueTag(this.sql, id, c.hash);
       this.queueMerge(id);
       inserted.push({ id, type, status, content: c.content });
       // Later items in the same batch are compared against this one too.
@@ -941,7 +434,7 @@ export class MemoryVault extends DurableObject<Env> {
     }
     for (const m of merges) if (removed.has(m.into)) m.from.forEach((f) => replaced.add(f));
     const ids = [...removed];
-    for (const id of ids) this.sql.exec(`DELETE FROM memories WHERE id = ?`, id);
+    for (const id of ids) { this.sql.exec(`DELETE FROM memories WHERE id = ?`, id); clearMemoryTags(this.sql, id); }
     const t = now();
     const restored: string[] = [];
     for (const id of replaced) {
@@ -991,6 +484,11 @@ export class MemoryVault extends DurableObject<Env> {
     if (filters.q) { where.push(PHRASE_MATCH); args.push(filters.q); }
     if (filters.area === "general") where.push("area IS NULL");
     else if (filters.area) { where.push("area = ?"); args.push(normalizeArea(filters.area)); }
+    if (filters.tag) {
+      const tag = normalizeTag(filters.tag);
+      if (tag) { where.push(`id IN (SELECT memory_id FROM memory_tags WHERE tag = ?)`); args.push(tag); }
+      else where.push("1 = 0");
+    }
     if (filters.conflicts) where.push(`status = 'active' AND similar_to IS NOT NULL AND EXISTS (SELECT 1 FROM memories s WHERE s.id = memories.similar_to AND s.status = 'active')`);
     if (filters.flagged) where.push(`status IN ('active','proposed') AND harmful_count > 0 AND harmful_count * 4 > helpful_count`);
     if (filters.stale) {
@@ -1004,7 +502,7 @@ export class MemoryVault extends DurableObject<Env> {
     const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const total = this.sql.exec(`SELECT COUNT(*) AS n FROM memories ${w}`, ...args).one().n as number;
     const rows = this.sql.exec(`SELECT ${COLS} FROM memories ${w} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
-      ...args, Math.min(limit, 500), Math.max(offset, 0)).toArray() as unknown as Memory[];
+      ...args, Math.min(limit, 500), Math.max(offset, 0)).toArray().map((r) => this.hydrate(r)!);
     return { total, limit, offset, memories: rows };
   }
 
@@ -1162,6 +660,7 @@ export class MemoryVault extends DurableObject<Env> {
     const m = this.get(id);
     if (!m) return { ok: false, error: "not found" };
     this.sql.exec(`UPDATE memories SET status = 'rejected', updated_at = ? WHERE id = ?`, now(), id);
+    clearMemoryTags(this.sql, id);
     this.markAreaSummaryDirty(m.area);
     this.audit("reject", id, actor);
     await this.indexNow([id]); // removes its vector: rejected items never surface semantically
@@ -1171,6 +670,7 @@ export class MemoryVault extends DurableObject<Env> {
     const m = this.get(id);
     if (!m) return { ok: false, error: "not found" };
     this.sql.exec(`DELETE FROM memories WHERE id = ?`, id);
+    clearMemoryTags(this.sql, id);
     this.markAreaSummaryDirty(m.area);
     this.audit("delete", id, actor);
     await this.indexNow([id]);
@@ -1201,6 +701,7 @@ export class MemoryVault extends DurableObject<Env> {
     this.markAreaSummaryDirty(m.area);
     this.audit("update", id, actor, { type });
     this.labelArea(id, { reset: true });
+    if (hash !== m.content_hash) queueTag(this.sql, id, hash);
     this.promoteAreas();
     await this.scheduleAlarm();
     // The stored embedding no longer matches content_hash, so it is treated as stale until re-embedded.
@@ -1231,6 +732,7 @@ export class MemoryVault extends DurableObject<Env> {
     const t = now();
     for (const m of targets) {
       this.sql.exec(`DELETE FROM memories WHERE id = ?`, m.id);
+      clearMemoryTags(this.sql, m.id);
       this.markAreaSummaryDirty(m.area);
       this.sql.exec(`INSERT INTO exclusions(id, pattern_hash, description, created_at) VALUES (?, ?, ?, ?)`,
         newId("excl"), m.content_hash, `forgotten ${m.type} (${input.id ? "by id" : "by phrase"})`, t);
@@ -1355,9 +857,13 @@ export class MemoryVault extends DurableObject<Env> {
     const superseded = supCut ? this.sql.exec(`SELECT id FROM memories WHERE status = 'superseded' AND updated_at < ?`, supCut).toArray().map((r) => r.id as string) : [];
     const rejected = rejCut ? this.sql.exec(`SELECT id, type, content_hash FROM memories WHERE status = 'rejected' AND updated_at < ?`, rejCut).toArray() : [];
     // Same predicate as the SELECT above (no await in between), so this deletes exactly those rows.
-    if (supCut) this.sql.exec(`DELETE FROM memories WHERE status = 'superseded' AND updated_at < ?`, supCut);
+    if (supCut) {
+      this.sql.exec(`DELETE FROM memories WHERE status = 'superseded' AND updated_at < ?`, supCut);
+      for (const id of superseded) clearMemoryTags(this.sql, id);
+    }
     for (const r of rejected) {
       this.sql.exec(`DELETE FROM memories WHERE id = ?`, r.id);
+      clearMemoryTags(this.sql, r.id as string);
       if (!this.isExcluded(r.content_hash as string))
         this.sql.exec(`INSERT INTO exclusions(id, pattern_hash, description, created_at) VALUES (?, ?, ?, ?)`,
           newId("excl"), r.content_hash, `expired rejected ${r.type}`, t);
@@ -1428,9 +934,12 @@ export class MemoryVault extends DurableObject<Env> {
     try {
       await runStage("syncIndex", () => this.syncIndex());
       let labeled = false;
-      await runStage("labelAreas", async () => { labeled = await this.labelAreasInBackground(); });
-      await runStage("merge", () => this.mergeInBackground());
-      if (!labeled) await runStage("summarizeAreas", () => this.summarizeAreas());
+      await runStage("labelAreas", async () => { labeled = await labelAreasInBackground(this.areaDeps()); });
+      await runStage("merge", () => mergeInBackground(this.mergeDeps()));
+      if (!labeled) {
+        await runStage("tag", () => tagInBackground({ sql: this.sql, env: this.env, audit: (a, id, actor, d) => this.audit(a, id, actor, d) }));
+        await runStage("summarizeAreas", () => this.summarizeAreas());
+      }
       if (Date.now() >= this.nextCleanupAt()) {
         this.sql.exec(`UPDATE settings SET value = ? WHERE key = 'next_cleanup_at'`, String(Date.now() + CLEANUP_EVERY_MS));
         await runStage("cleanup", () => this.cleanup());
@@ -1458,8 +967,9 @@ export class MemoryVault extends DurableObject<Env> {
   /** Operational health & background queue summary, for /api/health and external monitors. */
   async healthStatus() {
     const s = await this.getSettings();
-    const area_jobs = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM area_jobs`).one().n);
-    const merge_jobs = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM merge_jobs`).one().n);
+    const area_jobs = countJobs(this.sql, "area");
+    const merge_jobs = countJobs(this.sql, "merge");
+    const tag_jobs = countJobs(this.sql, "tag");
     const dirty_summaries = Number(this.sql.exec(
       `SELECT COUNT(*) AS n FROM areas a WHERE a.summary_dirty = 1 AND (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?`,
       AREA_SUMMARY_MIN_MEMORIES,
@@ -1472,7 +982,7 @@ export class MemoryVault extends DurableObject<Env> {
       flagged: s.flagged,
       stale_projects: s.stale_projects,
       index: s.index,
-      queues: { area_jobs, merge_jobs, dirty_summaries },
+      queues: { area_jobs, merge_jobs, tag_jobs, dirty_summaries },
       last_cleanup: s.last_cleanup,
     };
   }
@@ -1480,15 +990,9 @@ export class MemoryVault extends DurableObject<Env> {
   /** Deep vault diagnostics for /api/doctor: background queues, embedding drift, stale summaries, and content debt. */
   async doctor() {
     const s = await this.getSettings();
-    const jobStats = (table: "area_jobs" | "merge_jobs", maxAttempts: number) => {
-      const r = this.sql.exec(
-        `SELECT COUNT(*) AS pending, SUM(CASE WHEN attempts > 0 THEN 1 ELSE 0 END) AS failing,
-         SUM(CASE WHEN attempts >= ? THEN 1 ELSE 0 END) AS stuck FROM ${table}`, maxAttempts,
-      ).one();
-      return { pending: Number(r.pending ?? 0), failing: Number(r.failing ?? 0), stuck: Number(r.stuck ?? 0) };
-    };
-    const area_jobs = jobStats("area_jobs", AREA_JOB_MAX_ATTEMPTS);
-    const merge_jobs = jobStats("merge_jobs", MERGE_JOB_MAX_ATTEMPTS);
+    const area_jobs = jobStats(this.sql, "area", AREA_JOB_MAX_ATTEMPTS);
+    const merge_jobs = jobStats(this.sql, "merge", MERGE_JOB_MAX_ATTEMPTS);
+    const tag_jobs = jobStats(this.sql, "tag", TAG_JOB_MAX_ATTEMPTS);
     const embedding_drift = Number(this.sql.exec(
       `SELECT COUNT(*) AS n FROM memories WHERE status IN ('active','proposed') AND (embedding IS NULL OR embedded_hash IS NULL OR embedded_hash != content_hash)`,
     ).one().n);
@@ -1496,13 +1000,14 @@ export class MemoryVault extends DurableObject<Env> {
       `SELECT COUNT(*) AS n FROM areas a WHERE (a.summary_dirty = 1 OR a.summary IS NULL) AND (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?`,
       AREA_SUMMARY_MIN_MEMORIES,
     ).one().n);
-    const ok = s.index.failing === 0 && area_jobs.stuck === 0 && merge_jobs.stuck === 0 && embedding_drift === 0;
+    const ok = s.index.failing === 0 && area_jobs.stuck === 0 && merge_jobs.stuck === 0 && tag_jobs.stuck === 0 && embedding_drift === 0;
     return {
       ok,
       checked_at: now(),
       index: s.index,
       area_jobs,
       merge_jobs,
+      tag_jobs,
       embedding_drift,
       dirty_summaries,
       content_debt: {
@@ -1516,17 +1021,14 @@ export class MemoryVault extends DurableObject<Env> {
 
   /** Safe one-click repairs for /api/doctor/repair. */
   async repairDoctor(action: "retry_jobs" | "reembed_missing" | "refresh_summaries", actor = "ui") {
-    const t = now();
     if (action === "retry_jobs") {
-      const idx = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM index_jobs WHERE attempts > 0`).one().n);
-      const area = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM area_jobs WHERE attempts > 0`).one().n);
-      const merge = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM merge_jobs WHERE attempts > 0`).one().n);
-      this.sql.exec(`UPDATE index_jobs SET attempts = 0, next_at = ?, last_error = NULL WHERE attempts > 0`, t);
-      this.sql.exec(`UPDATE area_jobs SET attempts = 0, next_at = ?, last_error = NULL WHERE attempts > 0`, t);
-      this.sql.exec(`UPDATE merge_jobs SET attempts = 0, next_at = ?, last_error = NULL WHERE attempts > 0`, t);
-      this.audit("doctor_repair", null, actor, { action, reset: { index: idx, area, merge } });
+      const idx = resetFailingJobs(this.sql, "index");
+      const area = resetFailingJobs(this.sql, "area");
+      const merge = resetFailingJobs(this.sql, "merge");
+      const tag = resetFailingJobs(this.sql, "tag");
+      this.audit("doctor_repair", null, actor, { action, reset: { index: idx, area, merge, tag } });
       await this.scheduleAlarm();
-      return { ok: true, action, reset: { index: idx, area, merge } };
+      return { ok: true, action, reset: { index: idx, area, merge, tag } };
     }
     if (action === "reembed_missing") {
       const ids = this.sql.exec(

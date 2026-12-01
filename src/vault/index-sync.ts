@@ -1,7 +1,8 @@
 // Embeddings and durable Vectorize index synchronization.
 import type { Env } from "../env";
 import { AI_TIMEOUT_MS, chunk, VECTORIZE_TIMEOUT_MS, withTimeout } from "../helpers";
-import { EMBED_MODEL, INDEX_BATCH, indexRetryMs, now } from "./types";
+import { deleteJob, dueJobs, enqueueIndexJobs, failJob, hasJob } from "./jobs";
+import { EMBED_MODEL, INDEX_BATCH } from "./types";
 
 /** Embed texts; returns null (never throws) if Workers AI is unavailable. */
 export async function embedTexts(env: Env, texts: string[]): Promise<number[][] | null> {
@@ -20,11 +21,7 @@ export async function embedTexts(env: Env, texts: string[]): Promise<number[][] 
 }
 
 export function queueIndexJobs(sql: SqlStorage, ids: string[], reembed = false) {
-  const t = now();
-  for (const id of new Set(ids))
-    sql.exec(`INSERT INTO index_jobs(memory_id, seq, reembed, attempts, next_at) VALUES (?, 1, ?, 0, ?)
-      ON CONFLICT(memory_id) DO UPDATE SET seq = seq + 1, reembed = max(reembed, excluded.reembed), attempts = 0,
-        next_at = excluded.next_at, last_error = NULL`, id, reembed ? 1 : 0, t);
+  enqueueIndexJobs(sql, ids, reembed);
 }
 
 export async function syncIndexJobs(
@@ -34,19 +31,19 @@ export async function syncIndexJobs(
   scheduleAlarm: () => Promise<void>,
   ids?: string[],
 ): Promise<{ indexed: number; pending: number; error?: string }> {
-  type Job = { memory_id: string; seq: number; reembed: number; attempts: number };
+  type Job = { target_id: string; seq: number; reembed: number; attempts: number };
   const jobs = ((ids
-    ? [...new Set(ids)].flatMap((id) => sql.exec(`SELECT memory_id, seq, reembed, attempts FROM index_jobs WHERE memory_id = ?`, id).toArray())
-    : sql.exec(`SELECT memory_id, seq, reembed, attempts FROM index_jobs WHERE next_at <= ? ORDER BY next_at LIMIT ?`, now(), INDEX_BATCH).toArray()
-  ) as unknown as Job[]).filter((j) => !indexing.has(j.memory_id));
+    ? [...new Set(ids)].flatMap((id) => sql.exec(`SELECT target_id, seq, reembed, attempts FROM jobs WHERE kind = 'index' AND target_id = ?`, id).toArray())
+    : dueJobs(sql, "index", INDEX_BATCH)
+  ) as unknown as Job[]).filter((j) => !indexing.has(j.target_id));
   if (!jobs.length) return { indexed: 0, pending: 0 };
-  for (const j of jobs) indexing.add(j.memory_id);
+  for (const j of jobs) indexing.add(j.target_id);
   const errors = new Map<string, string>();
   try {
     type Upsert = { job: Job; id: string; hash: string; type: string; status: string; content: string; vec: number[] | null };
     const upserts: Upsert[] = []; const deletes: Job[] = [];
     for (const job of jobs) {
-      const r = sql.exec(`SELECT id, content, type, status, content_hash, embedded_hash, embedding FROM memories WHERE id = ?`, job.memory_id).toArray()[0];
+      const r = sql.exec(`SELECT id, content, type, status, content_hash, embedded_hash, embedding FROM memories WHERE id = ?`, job.target_id).toArray()[0];
       if (!r || r.status === "rejected") { deletes.push(job); continue; }
       const current = !job.reembed && r.embedding && r.embedded_hash === r.content_hash;
       upserts.push({
@@ -70,32 +67,30 @@ export async function syncIndexJobs(
       catch (e) { for (const u of part) errors.set(u.id, `vectorize upsert failed: ${(e as Error).message}`); }
     }
     for (const part of chunk(deletes, 500)) {
-      try { await withTimeout(env.VECTORIZE.deleteByIds(part.map((j) => j.memory_id)), VECTORIZE_TIMEOUT_MS, "vectorize delete"); }
-      catch (e) { for (const j of part) errors.set(j.memory_id, `vectorize delete failed: ${(e as Error).message}`); }
+      try { await withTimeout(env.VECTORIZE.deleteByIds(part.map((j) => j.target_id)), VECTORIZE_TIMEOUT_MS, "vectorize delete"); }
+      catch (e) { for (const j of part) errors.set(j.target_id, `vectorize delete failed: ${(e as Error).message}`); }
     }
   } finally {
-    for (const j of jobs) indexing.delete(j.memory_id);
+    for (const j of jobs) indexing.delete(j.target_id);
   }
   let indexed = 0;
-  const t = Date.now();
   for (const j of jobs) {
-    const err = errors.get(j.memory_id);
+    const err = errors.get(j.target_id);
     if (err) {
-      sql.exec(`UPDATE index_jobs SET attempts = attempts + 1, next_at = ?, last_error = ? WHERE memory_id = ? AND seq = ?`,
-        new Date(t + indexRetryMs(j.attempts + 1)).toISOString(), err, j.memory_id, j.seq);
+      failJob(sql, "index", j.target_id, j.attempts + 1, err, { seq: j.seq });
       continue;
     }
-    sql.exec(`DELETE FROM index_jobs WHERE memory_id = ? AND seq = ?`, j.memory_id, j.seq);
+    deleteJob(sql, "index", j.target_id, { seq: j.seq });
     indexed++;
   }
   if (errors.size) console.warn("index sync failed for", errors.size, "memories:", [...new Set(errors.values())].join("; "));
   const pending = jobs.length - indexed;
-  if (pending || jobs.some((j) => sql.exec(`SELECT 1 FROM index_jobs WHERE memory_id = ?`, j.memory_id).toArray().length)) await scheduleAlarm();
+  if (pending || jobs.some((j) => hasJob(sql, "index", j.target_id))) await scheduleAlarm();
   return { indexed, pending, ...(errors.size ? { error: [...new Set(errors.values())][0] } : {}) };
 }
 
 export function getIndexStatus(sql: SqlStorage) {
-  const r = sql.exec(`SELECT COUNT(*) AS pending, SUM(attempts > 0) AS failing, MIN(next_at) AS next_retry FROM index_jobs`).one();
-  const last = sql.exec(`SELECT last_error FROM index_jobs WHERE last_error IS NOT NULL ORDER BY next_at DESC LIMIT 1`).toArray()[0];
+  const r = sql.exec(`SELECT COUNT(*) AS pending, SUM(attempts > 0) AS failing, MIN(next_at) AS next_retry FROM jobs WHERE kind = 'index'`).one();
+  const last = sql.exec(`SELECT last_error FROM jobs WHERE kind = 'index' AND last_error IS NOT NULL ORDER BY next_at DESC LIMIT 1`).toArray()[0];
   return { pending: Number(r.pending), failing: Number(r.failing ?? 0), next_retry: r.pending ? r.next_retry : null, last_error: last?.last_error ?? null };
 }

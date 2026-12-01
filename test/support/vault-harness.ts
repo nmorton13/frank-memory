@@ -93,6 +93,9 @@ export function createVault(opts: { approvalMode?: "review" | "auto"; db?: Datab
     /** Answers of the area summary model, by prompt. */
     summary: (prompt: string): string => `- Summary for ${prompt.match(/area "([^"]+)"/)?.[1] ?? "area"}`,
     summaryCalls: 0,
+    /** Answers of the entity tag extraction model, by prompt. Returns [] by default. */
+    tag: (_prompt: string): string => "[]",
+    tagCalls: 0,
     chatDown: false, chatCalls: 0, prompts: [] as string[],
   };
 
@@ -115,6 +118,11 @@ export function createVault(opts: { approvalMode?: "review" | "auto"; db?: Datab
         const prompt = input.messages[0].content;
         state.prompts.push(prompt);
         return { response: state.summary(prompt) };
+      }
+      if (input.messages?.[0].content.startsWith("Extract 0 to 4 concrete named entities")) {
+        state.tagCalls++;
+        if (state.chatDown) throw new Error("AI unavailable");
+        return { response: state.tag(input.messages[0].content) };
       }
       if (input.messages && model === MERGE_MODEL) {
         state.chatCalls++;
@@ -175,12 +183,14 @@ export function createVault(opts: { approvalMode?: "review" | "auto"; db?: Datab
     vault,
     state,
     /** Make every queued index job due now (instead of waiting out its backoff). */
-    makeJobsDue() { db.prepare(`UPDATE index_jobs SET next_at = ?`).run(new Date(0).toISOString()); },
-    jobs() { return db.prepare(`SELECT memory_id, attempts, last_error FROM index_jobs`).all() as any[]; },
-    areaJobs() { return db.prepare(`SELECT memory_id, attempts, last_error FROM area_jobs`).all() as any[]; },
-    mergeJobs() { return db.prepare(`SELECT memory_id, attempts, last_error FROM merge_jobs`).all() as any[]; },
+    makeJobsDue() { db.prepare(`UPDATE jobs SET next_at = ? WHERE kind = 'index'`).run(new Date(0).toISOString()); },
+    jobs() { return db.prepare(`SELECT target_id AS memory_id, attempts, last_error FROM jobs WHERE kind = 'index'`).all() as any[]; },
+    areaJobs() { return db.prepare(`SELECT target_id AS memory_id, attempts, last_error FROM jobs WHERE kind = 'area'`).all() as any[]; },
+    mergeJobs() { return db.prepare(`SELECT target_id AS memory_id, attempts, last_error FROM jobs WHERE kind = 'merge'`).all() as any[]; },
+    tagJobs() { return db.prepare(`SELECT target_id AS memory_id, attempts, last_error FROM jobs WHERE kind = 'tag'`).all() as any[]; },
     /** Make every queued area job due now. */
-    makeAreaJobsDue() { db.prepare(`UPDATE area_jobs SET next_at = ?`).run(new Date(0).toISOString()); },
+    makeAreaJobsDue() { db.prepare(`UPDATE jobs SET next_at = ? WHERE kind = 'area'`).run(new Date(0).toISOString()); },
+    makeTagJobsDue() { db.prepare(`UPDATE jobs SET next_at = ? WHERE kind = 'tag'`).run(new Date(0).toISOString()); },
     db,
     vectors: vectorsById,
     /** Pin the embedding returned for an exact text. */
