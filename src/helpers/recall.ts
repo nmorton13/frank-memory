@@ -177,6 +177,8 @@ export const SIMILAR_SIM = 0.8;
 export const SESSION_DROP_SIM = 0.90;
 /** Session digest vs active: Clef contradiction at/above this cosine fast-tracks as proposed + similar_to. */
 export const SESSION_CONFLICT_SIM = 0.80;
+/** Staged-candidate near-dup: same content_hash OR cosine ≥ this vs a stored staged embedding bumps seen_count. */
+export const SESSION_STAGE_SIM = 0.85;
 
 const NEGATION_RE = /\b(?:not|no|never|none|nor|without|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|won't|can't|cannot|no longer|stopped|disabled|removed|declined)\b/gi;
 

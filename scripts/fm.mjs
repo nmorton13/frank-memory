@@ -13,8 +13,8 @@
  *   fm session -            read stdin → POST /api/sessions
  *   fm doctor
  *
- * Exit non-zero on failure when --json is set (or always for hard usage errors).
- * Network/auth failures print soft errors for hook use.
+ * Exit non-zero on usage errors and on network/HTTP/API failure (with or without --json).
+ * The SessionEnd hook stays fail-open via `|| true` around this CLI.
  */
 import { readFileSync } from "node:fs";
 
@@ -93,8 +93,8 @@ async function main() {
 
   if (cmd === "doctor") {
     const r = await api("GET", "/api/doctor");
-    if (!r.ok) out(r, jsonMode ? 1 : 0);
-    out({ ok: true, data: r.data }, r.data?.ok === false && jsonMode ? 1 : 0);
+    if (!r.ok) out(r, 1);
+    out({ ok: true, data: r.data }, r.data?.ok === false ? 1 : 0);
   }
 
   if (cmd === "recall") {
@@ -113,7 +113,7 @@ async function main() {
     if (limit) params.set("limit", limit);
     if (area) params.set("area", area);
     const r = await api("GET", "/api/recall?" + params.toString());
-    if (!r.ok) out(r, jsonMode ? 1 : 0);
+    if (!r.ok) out(r, 1);
     out({ ok: true, data: r.data });
   }
 
@@ -133,8 +133,8 @@ async function main() {
     if (source) body.source = source;
     if (source_date) body.source_date = source_date;
     const r = await api("POST", "/api/memories", body);
-    if (!r.ok) out(r, jsonMode ? 1 : 0);
-    out({ ok: !!r.data?.ok, data: r.data, error: r.data?.error }, r.data?.ok === false && jsonMode ? 1 : 0);
+    if (!r.ok) out(r, 1);
+    out({ ok: !!r.data?.ok, data: r.data, error: r.data?.error }, r.data?.ok === false ? 1 : 0);
   }
 
   if (cmd === "session") {
@@ -143,14 +143,14 @@ async function main() {
     try {
       content = readFileSync(0, "utf8");
     } catch (e) {
-      out({ ok: false, error: e.message || String(e) }, jsonMode ? 1 : 0);
+      out({ ok: false, error: e.message || String(e) }, 1);
     }
     content = content.trim();
-    if (!content) out({ ok: false, error: "empty stdin" }, jsonMode ? 1 : 0);
+    if (!content) out({ ok: false, error: "empty stdin" }, 1);
     const source = flag("--source") || "fm session";
     const r = await api("POST", "/api/sessions", { content, source });
-    if (!r.ok) out(r, jsonMode ? 1 : 0);
-    out({ ok: !!r.data?.ok, data: r.data, error: r.data?.error }, r.data?.ok === false && jsonMode ? 1 : 0);
+    if (!r.ok) out(r, 1);
+    out({ ok: !!r.data?.ok, data: r.data, error: r.data?.error }, r.data?.ok === false ? 1 : 0);
   }
 
   usage(`unknown command: ${cmd}`);

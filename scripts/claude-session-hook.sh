@@ -117,9 +117,14 @@ if [[ ! -s "$TMP" ]]; then
   exit 0
 fi
 
+# Hand temp-file ownership to the background subshell so EXIT trap does not
+# delete it while `fm session` still needs stdin.
+BG_TMP="$TMP"
+TMP=
 # Async, fail-open: never block SessionEnd on vault errors.
 (
-  node "$FM" session - --json --source "claude code session" <"$TMP" >/dev/null 2>&1 || true
+  node "$FM" session - --json --source "claude code session" <"$BG_TMP" >/dev/null 2>&1 || true
+  rm -f "$BG_TMP"
 ) &
 disown 2>/dev/null || true
 exit 0

@@ -3,8 +3,8 @@ import type { Env } from "../env";
 import {
   AI_TIMEOUT_MS, AREA_MODEL, chatText, CLEF_MIN_CONFLICT, contentHash, cosine,
   looksLikeSecret, MAX_CONTENT_LEN, MAX_SESSION_LEN, metadataProblem,
-  parseDigestCandidates, SESSION_CONFLICT_SIM, SESSION_DROP_SIM, sessionDigestPrompt,
-  unitVector, withTimeout,
+  parseDigestCandidates, SESSION_CONFLICT_SIM, SESSION_DROP_SIM, SESSION_STAGE_SIM,
+  sessionDigestPrompt, unitVector, withTimeout,
 } from "../helpers";
 import { deleteJob, dueJobs, enqueueHashJob, failJob } from "./jobs";
 import { judgeConflicts } from "./recall";
@@ -106,6 +106,30 @@ function bestActive(unit: Float32Array, pool: ActiveHit[]): { id: string; conten
   return best;
 }
 
+/** Match an existing staged row by exact content_hash, else by cosine ≥ SESSION_STAGE_SIM on stored embedding. */
+function findStagedMatch(
+  sql: SqlStorage,
+  hash: string,
+  unit: Float32Array | null,
+): { id: string; seen_count: number; score: number } | null {
+  const byHash = sql.exec(
+    `SELECT id, seen_count, score FROM staged_candidates WHERE content_hash = ?`,
+    hash,
+  ).toArray()[0];
+  if (byHash) return { id: byHash.id as string, seen_count: Number(byHash.seen_count), score: Number(byHash.score) };
+  if (!unit) return null;
+  let best: { id: string; seen_count: number; score: number; sim: number } | null = null;
+  for (const r of sql.exec(`SELECT id, seen_count, score, embedding FROM staged_candidates WHERE embedding IS NOT NULL`)) {
+    const vec = unitVector(new Float32Array(r.embedding as ArrayBuffer));
+    const sim = cosine(unit, vec);
+    if (sim < SESSION_STAGE_SIM) continue;
+    if (!best || sim > best.sim) {
+      best = { id: r.id as string, seen_count: Number(r.seen_count), score: Number(r.score), sim };
+    }
+  }
+  return best ? { id: best.id, seen_count: best.seen_count, score: best.score } : null;
+}
+
 async function digestOne(deps: SessionDeps, sessionId: string, jobHash: string | null, attempts: number) {
   const row = deps.sql.exec(`SELECT id, content, content_hash, status FROM sessions WHERE id = ?`, sessionId).toArray()[0];
   if (!row) {
@@ -185,22 +209,22 @@ async function digestOne(deps: SessionDeps, sessionId: string, jobHash: string |
       }
     }
 
-    // Novel (or similar without contradiction) → stage / bump seen_count.
+    // Novel (or similar without contradiction) → stage / bump seen_count (hash or cosine ≥ SESSION_STAGE_SIM).
     const emb = vecs?.[i] ? new Float32Array(vecs[i]).buffer : null;
-    const existing = deps.sql.exec(`SELECT id, seen_count, score FROM staged_candidates WHERE content_hash = ?`, c.hash).toArray()[0];
+    const existing = findStagedMatch(deps.sql, c.hash, unit);
     const t = now();
     if (existing) {
       const seen = Number(existing.seen_count) + 1;
       const score = Math.max(Number(existing.score), c.score);
       deps.sql.exec(
         `UPDATE staged_candidates SET seen_count = ?, score = ?, provenance = ?, type = ?, session_id = ?, updated_at = ?,
-         embedding = COALESCE(?, embedding) WHERE id = ?`,
-        seen, score, c.provenance, c.type, sessionId, t, emb, existing.id,
+         content = ?, content_hash = ?, embedding = COALESCE(?, embedding) WHERE id = ?`,
+        seen, score, c.provenance, c.type, sessionId, t, c.content, c.hash, emb, existing.id,
       );
       staged++;
       const promote = (c.provenance === "explicit_user" && score >= 6) || seen >= 2;
       if (promote) {
-        const r = await promoteStaged(deps, existing.id as string);
+        const r = await promoteStaged(deps, existing.id);
         if (r.ok) promoted++;
       }
     } else {

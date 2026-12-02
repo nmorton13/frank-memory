@@ -690,11 +690,15 @@ async function loadDoctor() {
     "Area jobs: " + d.area_jobs.pending + " pending, " + d.area_jobs.failing + " failing (" + d.area_jobs.stuck + " stuck)",
     "Merge jobs: " + d.merge_jobs.pending + " pending, " + d.merge_jobs.failing + " failing (" + d.merge_jobs.stuck + " stuck)",
     ...(d.tag_jobs ? ["Tag jobs: " + d.tag_jobs.pending + " pending, " + d.tag_jobs.failing + " failing (" + d.tag_jobs.stuck + " stuck)"] : []),
+    ...(d.session_digest_jobs ? ["Session digest jobs: " + d.session_digest_jobs.pending + " pending, " + d.session_digest_jobs.failing + " failing (" + d.session_digest_jobs.stuck + " stuck)"] : []),
+    ...(d.sessions_pending != null ? ["Sessions pending digest: " + d.sessions_pending] : []),
+    ...(d.staged != null ? ["Staged candidates: " + d.staged] : []),
     "Embedding drift: " + d.embedding_drift + " memories missing/stale embeddings",
     "Area summaries: " + d.dirty_summaries + " needing refresh",
     "Inbox debt: " + d.content_debt.proposed + " proposed, " + d.content_debt.conflicts + " conflicts, " + d.content_debt.flagged + " flagged, " + d.content_debt.stale_projects + " stale",
   ];
-  const anyFailing = d.index.failing > 0 || d.area_jobs.failing > 0 || d.merge_jobs.failing > 0 || (d.tag_jobs && d.tag_jobs.failing > 0);
+  const anyFailing = d.index.failing > 0 || d.area_jobs.failing > 0 || d.merge_jobs.failing > 0 || (d.tag_jobs && d.tag_jobs.failing > 0)
+    || (d.session_digest_jobs && d.session_digest_jobs.failing > 0);
   $("doctor").innerHTML = '<div class="meta" style="line-height:1.7">' + rows.map(esc).join("<br>") + '</div>' +
     '<div class="row" style="margin-top:.5rem">' +
     (anyFailing ? '<button class="p sm" onclick="repairDoctor(\'retry_jobs\')">Retry failed jobs</button>' : '') +

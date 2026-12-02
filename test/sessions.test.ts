@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseDigestCandidates, SESSION_CONFLICT_SIM, SESSION_DROP_SIM, MAX_SESSION_LEN } from "../src/helpers";
+import { parseDigestCandidates, SESSION_CONFLICT_SIM, SESSION_DROP_SIM, SESSION_STAGE_SIM, MAX_SESSION_LEN } from "../src/helpers";
 import { createVault, vectorNear } from "./support/vault-harness";
 
 describe("parseDigestCandidates", () => {
@@ -89,6 +89,54 @@ describe("session learning vault", () => {
     expect(proposed.memories[0].provenance).toBe("explicit_user");
     expect(proposed.memories[0].seen_count).toBe(1);
     expect((await h.vault.listStaged()).staged).toHaveLength(0);
+  });
+
+  it("bumps seen_count on differently worded staged near-dups (cosine ≥ 0.85) and promotes at 2", async () => {
+    const h = createVault({ approvalMode: "review" });
+    const first = "Sam likes short, direct answers in chat.";
+    const second = "Sam prefers brief direct replies when chatting.";
+    const base = h.embeddingOf(first);
+    h.embedAs(first, base);
+    h.embedAs(second, vectorNear(base, 0.88, "stage-near"));
+
+    h.state.digest = () => JSON.stringify([
+      { content: first, type: "preference", provenance: "observed_pattern", score: 5 },
+    ]);
+    await h.vault.logSession({ content: "recap 1: short answers", actor: "test" });
+    for (let i = 0; i < 5; i++) {
+      h.db.prepare(`DELETE FROM jobs WHERE kind = 'area'`).run();
+      h.makeSessionDigestJobsDue();
+      await h.vault.alarm();
+      if ((await h.vault.listSessions()).sessions.every((s: any) => s.status !== "pending")) break;
+    }
+    let staged = await h.vault.listStaged();
+    expect(staged.staged).toHaveLength(1);
+    expect(Number(staged.staged[0].seen_count)).toBe(1);
+    const stagedId = String(staged.staged[0].id);
+
+    h.state.digest = () => JSON.stringify([
+      { content: second, type: "preference", provenance: "observed_pattern", score: 5 },
+    ]);
+    await h.vault.logSession({ content: "recap 2: brief replies", actor: "test" });
+    for (let i = 0; i < 5; i++) {
+      h.db.prepare(`DELETE FROM jobs WHERE kind = 'area'`).run();
+      h.makeSessionDigestJobsDue();
+      await h.vault.alarm();
+      const pending = (await h.vault.listSessions()).sessions.some((s: any) => s.status === "pending");
+      if (!pending) break;
+    }
+
+    // Cosine match should have bumped the same staged row to seen=2 and promoted it.
+    staged = await h.vault.listStaged();
+    expect(staged.staged).toHaveLength(0);
+    const proposed = await h.vault.listMemories({ status: "proposed" });
+    expect(proposed.total).toBe(1);
+    expect(Number(proposed.memories[0].seen_count)).toBe(2);
+    expect(proposed.memories[0].content).toBe(second);
+    // Only one staged id ever existed (near-dup, not a second row).
+    const audits = h.db.prepare(`SELECT details FROM audit WHERE action = 'session_stage'`).all() as any[];
+    expect(audits.some((a) => String(a.details).includes(stagedId))).toBe(true);
+    expect(SESSION_STAGE_SIM).toBe(0.85);
   });
 
   it("drops near-identical active memories at surprisal threshold without conflict", async () => {
