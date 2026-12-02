@@ -44,13 +44,16 @@ export async function backupVault(deps: BackupDeps, opts: { embeddings?: boolean
     guide_history: all(`SELECT version, content, updated_at, actor FROM guide_history ORDER BY id`),
     settings: Object.fromEntries(all(`SELECT key, value FROM settings`).filter((r) => !LOCAL_SETTINGS.includes(r.key)).map((r) => [r.key, r.value])),
     memories: all(`SELECT id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at,
-        similar_to, embedded_hash, embedding, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, tags FROM memories ORDER BY created_at, id`)
+        similar_to, embedded_hash, embedding, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, tags, provenance, seen_count FROM memories ORDER BY created_at, id`)
       .map((m) => ({ ...m, tags: parseStoredTags(m.tags), embedding: withEmbeddings && m.embedding ? bufferToBase64(m.embedding) : null })),
     exclusions: all(`SELECT id, pattern_hash, description, created_at FROM exclusions ORDER BY created_at, id`),
     batches: all(`SELECT id, source, added, created_at, undone_at FROM batches ORDER BY created_at, id`),
     audit: all(`SELECT action, memory_id, actor, details, timestamp FROM audit ORDER BY id`),
     areas: all(`SELECT name, aliases, description, embedding, summary, summary_updated_at, created_by, created_at FROM areas ORDER BY name`)
       .map((a) => ({ ...a, aliases: JSON.parse(a.aliases), embedding: withEmbeddings && a.embedding ? bufferToBase64(a.embedding) : null })),
+    sessions: all(`SELECT id, content, source, content_hash, status, created_at, digested_at FROM sessions ORDER BY created_at, id`),
+    staged_candidates: all(`SELECT id, content, type, provenance, score, seen_count, session_id, content_hash, embedding, created_at, updated_at FROM staged_candidates ORDER BY created_at, id`)
+      .map((s) => ({ ...s, embedding: withEmbeddings && s.embedding ? bufferToBase64(s.embedding) : null })),
   };
 }
 
@@ -70,20 +73,26 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
 
   const previous = deps.sql.exec(`SELECT id FROM memories`).toArray().map((r) => r.id as string);
   const reembed = memories.filter((m) => !m.embedding && m.status !== "rejected").length;
-  const restored = { memories: memories.length, exclusions: b.exclusions.length, batches: b.batches.length, audit: b.audit.length, guide_version: b.guide.version };
+  const sessions = b.sessions ?? [];
+  const staged = b.staged_candidates ?? [];
+  const restored = {
+    memories: memories.length, exclusions: b.exclusions.length, batches: b.batches.length, audit: b.audit.length,
+    guide_version: b.guide.version, sessions: sessions.length, staged_candidates: staged.length,
+  };
   try {
     deps.ctx.storage.transactionSync(() => {
-      for (const table of ["memories", "memory_tags", "exclusions", "batches", "guide_history", "audit", "jobs", "areas", "merge_checked"]) deps.sql.exec(`DELETE FROM ${table}`);
+      for (const table of ["memories", "memory_tags", "exclusions", "batches", "guide_history", "audit", "jobs", "areas", "merge_checked", "sessions", "staged_candidates"]) deps.sql.exec(`DELETE FROM ${table}`);
       deps.sql.exec(`DELETE FROM settings WHERE key NOT IN (${LOCAL_SETTINGS.map(() => "?").join(",")})`, ...LOCAL_SETTINGS);
       for (const m of memories) {
         const tags = normalizeTagList(m.tags);
         deps.sql.exec(`INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at,
             created_at, updated_at, similar_to, embedding, embedded_hash, area, area_source, area_hint,
-            helpful_count, harmful_count, flagged_reason, evergreen, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            helpful_count, harmful_count, flagged_reason, evergreen, tags, provenance, seen_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           m.id, m.content, m.type, m.status, m.supersedes ?? null, m.source ?? null, m.content_hash, m.batch_id ?? null, m.source_date ?? null,
           m.confirmed_at ?? null, m.created_at, m.updated_at, m.similar_to ?? null, m.embedding, m.embedding ? m.content_hash : null,
           m.area ?? null, m.area_source ?? null, m.area_hint ?? null,
-          Number(m.helpful_count ?? 0), Number(m.harmful_count ?? 0), m.flagged_reason ?? null, m.evergreen ? 1 : 0, JSON.stringify(tags));
+          Number(m.helpful_count ?? 0), Number(m.harmful_count ?? 0), m.flagged_reason ?? null, m.evergreen ? 1 : 0, JSON.stringify(tags),
+          m.provenance ?? null, m.seen_count == null ? null : Number(m.seen_count));
         if (tags.length) writeMemoryTags(deps.sql, m.id, tags);
       }
       for (const a of b.areas ?? []) {
@@ -104,6 +113,15 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
       deps.sql.exec(`INSERT OR IGNORE INTO settings(key, value) VALUES ('approval_mode', 'review')`);
       for (const a of b.audit)
         deps.sql.exec(`INSERT INTO audit(action, memory_id, actor, details, timestamp) VALUES (?, ?, ?, ?, ?)`, a.action, a.memory_id ?? null, a.actor ?? null, a.details ?? null, a.timestamp);
+      for (const s of sessions)
+        deps.sql.exec(`INSERT INTO sessions(id, content, source, content_hash, status, created_at, digested_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          s.id, s.content, s.source ?? null, s.content_hash, s.status, s.created_at, s.digested_at ?? null);
+      for (const s of staged) {
+        const emb = sameModel && s.embedding ? base64ToBuffer(s.embedding) : null;
+        deps.sql.exec(`INSERT INTO staged_candidates(id, content, type, provenance, score, seen_count, session_id, content_hash, embedding, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          s.id, s.content, s.type, s.provenance, s.score, s.seen_count, s.session_id ?? null, s.content_hash,
+          emb?.byteLength === EMBED_DIMS * 4 ? emb : null, s.created_at, s.updated_at);
+      }
       deps.queueIndex([...previous, ...memories.map((m) => m.id)]);
       deps.audit("restore", null, actor, { from: b.exported_at, replaced: previous.length, ...restored, reembed });
       for (const a of deps.areaDefs()) deps.refreshAreaTerms(a.name);

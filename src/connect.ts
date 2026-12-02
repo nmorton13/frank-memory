@@ -49,7 +49,7 @@ Use frank-memory (MCP server at ${mcp}) as my durable shared memory across agent
 
 ## 3. Start using the vault
 
-Once the tools appear (\`get_operating_guide\`, \`recall\`, \`remember\`, \`propose_memory\`, \`bulk_remember\`, \`list_memories\`, \`get_history\`, \`forget\`):
+Once the tools appear (\`get_operating_guide\`, \`recall\`, \`remember\`, \`propose_memory\`, \`log_session\`, \`bulk_remember\`, \`list_memories\`, \`get_history\`, \`forget\`):
 
 1. Call \`get_operating_guide\` and follow it. It is the vault's approved standing guidance.
 2. Run the **first-session import** (section 4).
@@ -67,6 +67,16 @@ Do this once per app, and again whenever {owner} asks you to rerun the import. I
 5. **Read back**: report the active, needs-review or possible-conflict, near-duplicate, duplicate, and excluded counts and the batch id, then \`recall\` one or two items to confirm. Say "proposed" when that's the status.
 
 **Reruns:** propose only items that are new or changed since the last import from your app. You don't need to check each one against the vault first: duplicates are skipped on import. If nothing is new, or nothing is accessible, report zero and stop.
+
+## 5. Optional: Claude Code SessionEnd hook
+
+For automatic session capture without MCP chatter, install the fail-open SessionEnd hook from the frank-memory repo:
+
+1. Set \`FM_URL\` to this vault's base URL and a Cloudflare Access service token (\`CF_ACCESS_CLIENT_ID\` / \`CF_ACCESS_CLIENT_SECRET\`) the same way \`scripts/doctor.sh\` / \`scripts/backup.sh\` use them.
+2. Ensure \`scripts/fm.mjs\` is executable (\`node scripts/fm.mjs doctor --json\` should return ok).
+3. Point Claude Code's \`SessionEnd\` hook at \`scripts/claude-session-hook.sh\` (it strips the transcript to ~12–16KB of recent user/assistant turns and pipes to \`fm session -\` asynchronously so session end is never blocked).
+
+Prefer \`log_session\` / the hook for raw dumps; keep \`remember\` for one durable fact at a time.
 
 `, ownerName);
 }

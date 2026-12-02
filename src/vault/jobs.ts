@@ -1,7 +1,7 @@
-// Unified background job queue (index, area, merge, tag) backed by a single SQLite `jobs` table.
+// Unified background job queue (index, area, merge, tag, session_digest) backed by a single SQLite `jobs` table.
 import { indexRetryMs, now } from "./types";
 
-export type JobKind = "index" | "area" | "merge" | "tag";
+export type JobKind = "index" | "area" | "merge" | "tag" | "session_digest";
 
 export interface JobRow {
   target_id: string;

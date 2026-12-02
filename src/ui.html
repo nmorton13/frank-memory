@@ -171,11 +171,24 @@
   <!-- ACTIVITY -->
   <div id="tab-activity" class="tab-panel">
     <section>
+      <details open>
+        <summary><strong>Session logs</strong> <span id="sesscount" class="pill">0</span></summary>
+        <p class="meta">Raw session dumps waiting for or past background digest. Not an approval queue.</p>
+        <div id="sessions" class="muted">Loading…</div>
+      </details>
+      <details style="margin-top:.8rem">
+        <summary><strong>Staging</strong> <span id="stgcount" class="pill">0</span></summary>
+        <p class="meta">Digest candidates not yet promoted to Inbox. Promote when seen ≥ 2 or explicit_user with score ≥ 6 (automatic), or promote manually.</p>
+        <div id="staged" class="muted">Loading…</div>
+      </details>
+    </section>
+    <section>
       <h2>Activity log
         <select id="faudit" style="margin-left:auto" onchange="renderAudit()">
           <option value="">all actions</option>
           <option value="writes">writes (remember / update / approve / delete / forget)</option>
           <option value="quality_reject">quality_reject</option>
+          <option value="session">session digest / stage / promote</option>
           <option value="merge">merges &amp; refusals</option>
           <option value="area">areas</option>
           <option value="conflict">conflicts</option>
@@ -208,6 +221,8 @@
         <label>Replaced memories <input id="r_superseded_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Rejected <input id="r_rejected_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Activity log <input id="r_audit_days" type="number" min="0" max="3650" style="width:6em"> days</label>
+        <label>Session dumps <input id="r_session_days" type="number" min="0" max="3650" style="width:6em"> days</label>
+        <label>Staged candidates <input id="r_staged_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <label>Project staleness <input id="r_project_stale_days" type="number" min="0" max="3650" style="width:6em"> days</label>
         <button class="p" onclick="saveRetention()">Save</button><button onclick="cleanupNow()">Clean up now</button>
       </div>
@@ -269,6 +284,8 @@ function isFlagged(m) {
 
 function memHtml(m, mode) {
   const meta = [m.source && ("source: " + esc(m.source)), m.source_date && ("source date: " + esc(m.source_date)),
+    m.provenance && ("provenance: " + esc(m.provenance)),
+    m.seen_count != null && ("seen " + Number(m.seen_count)),
     "added " + fmt(m.created_at), m.updated_at !== m.created_at && ("updated " + fmt(m.updated_at)),
     m.confirmed_at && ("confirmed " + fmt(m.confirmed_at)), m.batch_id && ("batch " + esc(m.batch_id)),
     m.supersedes && ("supersedes " + esc(m.supersedes)),
@@ -344,12 +361,13 @@ function render(el, rows, mode) {
 async function loadSettings() {
   const s = await call("/settings");
   $("mode").value = s.approval_mode;
-  for (const k of ["superseded_days", "rejected_days", "audit_days"]) $("r_" + k).value = s.retention[k];
+  for (const k of ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"]) $("r_" + k).value = s.retention[k];
   projectStaleDays = Number(s.project_stale_days ?? 60);
   $("r_project_stale_days").value = projectStaleDays;
   if ($("staledays-label")) $("staledays-label").textContent = projectStaleDays > 0 ? String(projectStaleDays) : "off (0)";
   const c = s.last_cleanup;
-  $("lastclean").textContent = c ? "Last cleanup " + fmt(c.at) + ": removed " + c.superseded + " replaced, " + c.rejected + " rejected, " + c.audit + " log entries" : "No cleanup has run yet.";
+  $("lastclean").textContent = c ? "Last cleanup " + fmt(c.at) + ": removed " + c.superseded + " replaced, " + c.rejected + " rejected, " + c.audit + " log entries" +
+    (c.sessions != null ? ", " + c.sessions + " sessions" : "") + (c.staged != null ? ", " + c.staged + " staged" : "") : "No cleanup has run yet.";
   $("counts").textContent = Object.entries(s.counts).map(([k, v]) => v + " " + k).join(" · ");
   const ix = s.index;
   $("indexstatus").textContent = !ix || !ix.pending ? "Search index is up to date."
@@ -452,16 +470,44 @@ async function removeExclusion(id) {
   if (r.ok) { toast("Exclusion removed"); loadExclusions(); }
 }
 
+async function loadSessions() {
+  const r = await call("/sessions?limit=50");
+  const rows = r.sessions || [];
+  $("sesscount").textContent = rows.length;
+  $("sessions").innerHTML = rows.length ? rows.map((s) =>
+    '<div class="row mem"><span style="flex:1"><span class="pill st-' + esc(s.status === "digested" ? "active" : s.status === "failed" ? "rejected" : "proposed") + '">' + esc(s.status) + '</span> ' +
+    esc(s.id) + ' · ' + Number(s.chars || 0) + ' chars · ' + esc(s.source || "") + ' · ' + fmt(s.created_at) +
+    (s.digested_at ? ' · digested ' + fmt(s.digested_at) : "") + '</span></div>').join("") : '<span class="muted">No session logs yet.</span>';
+}
+async function loadStaged() {
+  const r = await call("/staged?limit=50");
+  const rows = r.staged || [];
+  $("stgcount").textContent = rows.length;
+  $("staged").innerHTML = rows.length ? rows.map((s) =>
+    '<div class="row mem"><span style="flex:1"><span class="pill">' + esc(s.type) + '</span> <span class="pill">' + esc(s.provenance) + '</span> ' +
+    'score ' + Number(s.score) + ' · seen ' + Number(s.seen_count) + '<div class="c" style="margin-top:.2rem">' + esc(s.content) + '</div>' +
+    '<span class="meta">' + esc(s.id) + ' · ' + fmt(s.updated_at) + '</span></span>' +
+    '<button class="p sm" onclick="promoteStaged(decodeURIComponent(\'' + escJs(s.id) + '\'))">Promote</button></div>').join("") : '<span class="muted">Nothing staged.</span>';
+}
+async function promoteStaged(id) {
+  const r = await call("/staged/" + encodeURIComponent(id) + "/promote", "POST");
+  if (r.ok) { toast("Promoted to Inbox"); loadStaged(); loadInbox(); }
+  else toast(r.error || "Promote failed");
+}
+
 let auditRows = [];
 async function loadAudit() {
   auditRows = await call("/audit?limit=200");
   renderAudit();
+  loadSessions();
+  loadStaged();
 }
 function renderAudit() {
   const f = $("faudit").value;
   const match = (a) => {
     if (!f) return true;
     if (f === "writes") return ["remember","update","approve","approve_merge","reject","delete","forget","confirm"].includes(a.action);
+    if (f === "session") return a.action.startsWith("session") || a.action === "log_session";
     if (f === "merge") return a.action.startsWith("merge");
     if (f === "area") return a.action.startsWith("area");
     if (f === "conflict") return a.action.startsWith("conflict");
@@ -688,7 +734,7 @@ async function loadDefaultGuide() {
 }
 async function saveGuide() { const r = await call("/guide", "PUT", { content: $("guide").value }); if (r.ok) { toast("Guide v" + r.version); $("gdiff").style.display = "none"; loadGuide(); } }
 async function saveRetention() {
-  const retention = {}; for (const k of ["superseded_days", "rejected_days", "audit_days"]) retention[k] = $("r_" + k).value;
+  const retention = {}; for (const k of ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"]) retention[k] = $("r_" + k).value;
   const r = await call("/settings", "PUT", { retention, project_stale_days: $("r_project_stale_days").value });
   if (r.ok) { toast("Settings saved"); loadSettings(); loadInbox(); }
 }

@@ -79,6 +79,13 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
       },
       intParam(qp.get("limit"), 100, 1, 500), intParam(qp.get("offset"), 0, 0, 1_000_000)));
   if (p === "/memories" && m === "POST") return json(await vault.remember({ ...(await body()), actor: "ui" }));
+  if (p === "/sessions" && m === "GET") return json(await vault.listSessions(intParam(qp.get("limit"), 50, 1, 200)));
+  if (p === "/sessions" && m === "POST") {
+    const b = await body();
+    return json(await vault.logSession({ content: String(b.content ?? ""), source: typeof b.source === "string" ? b.source : undefined, actor: "ui" }));
+  }
+  if (p === "/staged" && m === "GET") return json(await vault.listStaged(intParam(qp.get("limit"), 50, 1, 200)));
+  if ((r = p.match(/^\/staged\/([\w-]+)\/promote$/)) && m === "POST") return json(await vault.promoteStagedCandidate(r[1], "ui"));
   if (p === "/recall" && m === "GET")
     return json(await vault.recall({ query: qp.get("q") ?? "", limit: intParam(qp.get("limit"), 20, 1, 50), type: qp.get("type") || undefined,
       status: qp.get("status") || undefined, area: qp.get("area") || undefined, complete: qp.get("complete") === "1", explain: qp.get("explain") === "1" }));

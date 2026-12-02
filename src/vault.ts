@@ -11,7 +11,7 @@ import {
 } from "./helpers";
 import {
   AREA_JOB_MAX_ATTEMPTS, CLEANUP_EVERY_MS, COLS, EMBED_MODEL, FORGET_PAGE, ListFilters, Memory,
-  MERGE_JOB_MAX_ATTEMPTS, newId, now, PHRASE_MATCH, RecallHit, TAG_JOB_MAX_ATTEMPTS,
+  MERGE_JOB_MAX_ATTEMPTS, newId, now, PHRASE_MATCH, RecallHit, SESSION_DIGEST_MAX_ATTEMPTS, TAG_JOB_MAX_ATTEMPTS,
 } from "./vault/types";
 import { migrateVault } from "./vault/schema";
 import { countJobs, earliestJobAt, jobStats, resetFailingJobs } from "./vault/jobs";
@@ -29,6 +29,10 @@ import {
 import { listMerges as queryMerges, mergeInBackground, queueMerge as enqueueMerge, undoMerge as doUndoMerge } from "./vault/merge";
 import { judgeConflicts, recallMemories } from "./vault/recall";
 import { backupVault, exportVault, restoreVault } from "./vault/backup";
+import {
+  digestSessionsInBackground, expireSessions, expireStaged, listSessions as querySessions,
+  listStaged as queryStaged, logSession as doLogSession, promoteStaged,
+} from "./vault/sessions";
 
 export { EMBED_MODEL };
 export type { ListFilters, Memory, RecallHit };
@@ -170,6 +174,64 @@ export class MemoryVault extends DurableObject<Env> {
   private approvalMode(): "review" | "auto" {
     const r = this.sql.exec(`SELECT value FROM settings WHERE key = 'approval_mode'`).toArray()[0];
     return r?.value === "auto" ? "auto" : "review";
+  }
+
+  // ---------- session learning ----------
+  private sessionDeps() {
+    return {
+      sql: this.sql, env: this.env,
+      embed: (texts: string[]) => this.embed(texts),
+      audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => this.audit(action, memoryId, actor, details),
+      scheduleAlarm: () => this.scheduleAlarm(),
+      insertProposed: (input: {
+        content: string; type: string; source?: string | null; similar_to?: string | null;
+        provenance?: string | null; seen_count?: number | null; actor: string;
+      }) => this.insertSessionProposed(input),
+      findByHash: (hash: string) => this.findByHash(hash),
+      isExcluded: (hash: string) => this.isExcluded(hash),
+    };
+  }
+
+  /** Proposed memory from session digest / promotion — no quality LLM gate; still secret/dedupe checked upstream. */
+  private async insertSessionProposed(input: {
+    content: string; type: string; source?: string | null; similar_to?: string | null;
+    provenance?: string | null; seen_count?: number | null; actor: string;
+  }) {
+    const content = input.content.trim();
+    if (!content) return { ok: false, error: "content is empty" };
+    if (content.length > MAX_CONTENT_LEN) return { ok: false, error: `content too long (max ${MAX_CONTENT_LEN} chars)` };
+    if (looksLikeSecret(content)) return { ok: false, error: "secret" };
+    const hash = await contentHash(content);
+    if (this.isExcluded(hash)) return { ok: false, error: "excluded" };
+    const dup = this.findByHash(hash);
+    if (dup) return { ok: true, duplicate: true, id: dup.id };
+    const id = newId();
+    const t = now();
+    const type: MemoryType = isMemoryType(input.type) ? input.type : "note";
+    this.sql.exec(
+      `INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, provenance, seen_count)
+       VALUES (?, ?, ?, 'proposed', NULL, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
+      id, content, type, input.source ?? null, hash, t, t, input.similar_to ?? null, input.provenance ?? null, input.seen_count ?? null,
+    );
+    this.audit("remember", id, input.actor, { type, status: "proposed", provenance: input.provenance, seen_count: input.seen_count, session: true });
+    this.labelArea(id);
+    queueTag(this.sql, id, hash);
+    this.queueMerge(id);
+    this.promoteAreas();
+    await this.indexNow([id]);
+    await this.scheduleAlarm();
+    return { ok: true, id };
+  }
+
+  async logSession(input: { content: string; source?: string; actor?: string }) {
+    return doLogSession(this.sessionDeps(), input);
+  }
+  async listSessions(limit = 50) { return { sessions: querySessions(this.sql, limit) }; }
+  async listStaged(limit = 50) { return { staged: queryStaged(this.sql, limit) }; }
+  async promoteStagedCandidate(id: string, actor = "ui") {
+    const r = await promoteStaged(this.sessionDeps(), id);
+    if (r.ok && r.id) this.audit("session_promote_manual", r.id, actor, { staged_id: id });
+    return r;
   }
 
   // ---------- writes ----------
@@ -845,14 +907,16 @@ export class MemoryVault extends DurableObject<Env> {
 
   /**
    * Remove history past its retention period: superseded memories, rejected memories (their content hash is kept
-   * as an exclusion so the same text isn't re-imported, like forget), and old audit entries. Active and proposed
-   * memories are never touched.
+   * as an exclusion so the same text isn't re-imported, like forget), old audit entries, raw sessions (~60d), and
+   * unpromoted staged candidates (~21d hard-delete, no exclusion). Active and proposed memories are never touched.
    */
   async cleanup(actor = "system", nowMs = Date.now()) {
     const ret = this.retention();
     const supCut = retentionCutoff(ret.superseded_days, nowMs);
     const rejCut = retentionCutoff(ret.rejected_days, nowMs);
     const audCut = retentionCutoff(ret.audit_days, nowMs);
+    const sessCut = retentionCutoff(ret.session_days, nowMs);
+    const stagedCut = retentionCutoff(ret.staged_days, nowMs);
     const t = now();
     const superseded = supCut ? this.sql.exec(`SELECT id FROM memories WHERE status = 'superseded' AND updated_at < ?`, supCut).toArray().map((r) => r.id as string) : [];
     const rejected = rejCut ? this.sql.exec(`SELECT id, type, content_hash FROM memories WHERE status = 'rejected' AND updated_at < ?`, rejCut).toArray() : [];
@@ -873,11 +937,13 @@ export class MemoryVault extends DurableObject<Env> {
       audit = this.sql.exec(`SELECT COUNT(*) AS n FROM audit WHERE timestamp < ?`, audCut).one().n as number;
       this.sql.exec(`DELETE FROM audit WHERE timestamp < ?`, audCut);
     }
+    const sessions = sessCut ? expireSessions(this.sql, sessCut, (a, id, act, d) => this.audit(a, id, act, d)) : 0;
+    const staged = stagedCut ? expireStaged(this.sql, stagedCut, (a, id, act, d) => this.audit(a, id, act, d)) : 0;
     this.queueIndex(superseded); // rejected rows already have no vectors
     await this.syncIndex(superseded);
-    const result = { at: t, superseded: superseded.length, rejected: rejected.length, audit };
+    const result = { at: t, superseded: superseded.length, rejected: rejected.length, audit, sessions, staged };
     this.sql.exec(`INSERT INTO settings(key, value) VALUES ('last_cleanup', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, JSON.stringify(result));
-    if (superseded.length || rejected.length || audit) this.audit("cleanup", null, actor, result);
+    if (superseded.length || rejected.length || audit || sessions || staged) this.audit("cleanup", null, actor, result);
     return { ok: true, ...result };
   }
   async setApprovalMode(mode: string, actor = "ui") {
@@ -926,7 +992,7 @@ export class MemoryVault extends DurableObject<Env> {
   async backup(opts: { embeddings?: boolean } = {}): Promise<Backup> { return backupVault(this.backupDeps(), opts); }
   async restore(input: unknown, opts: { replace?: boolean } = {}, actor = "ui") { return restoreVault(this.backupDeps(), input, opts, actor); }
 
-  /** Retries due index jobs, runs background labeling/merging/summaries and daily cleanup, then schedules the next alarm. */
+  /** Retries due index jobs, runs background labeling/merging/digest/summaries and daily cleanup, then schedules the next alarm. */
   async alarm() {
     const runStage = async (name: string, fn: () => Promise<unknown>) => {
       try { await fn(); } catch (e) { console.warn(`alarm stage ${name} failed:`, (e as Error).message); }
@@ -936,8 +1002,10 @@ export class MemoryVault extends DurableObject<Env> {
       let labeled = false;
       await runStage("labelAreas", async () => { labeled = await labelAreasInBackground(this.areaDeps()); });
       await runStage("merge", () => mergeInBackground(this.mergeDeps()));
+      // Heavier AI stages wait when labeling did work this tick (!labeled pacing).
       if (!labeled) {
         await runStage("tag", () => tagInBackground({ sql: this.sql, env: this.env, audit: (a, id, actor, d) => this.audit(a, id, actor, d) }));
+        await runStage("sessionDigest", () => digestSessionsInBackground(this.sessionDeps()));
         await runStage("summarizeAreas", () => this.summarizeAreas());
       }
       if (Date.now() >= this.nextCleanupAt()) {
@@ -970,6 +1038,7 @@ export class MemoryVault extends DurableObject<Env> {
     const area_jobs = countJobs(this.sql, "area");
     const merge_jobs = countJobs(this.sql, "merge");
     const tag_jobs = countJobs(this.sql, "tag");
+    const session_digest_jobs = countJobs(this.sql, "session_digest");
     const dirty_summaries = Number(this.sql.exec(
       `SELECT COUNT(*) AS n FROM areas a WHERE a.summary_dirty = 1 AND (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?`,
       AREA_SUMMARY_MIN_MEMORIES,
@@ -982,7 +1051,7 @@ export class MemoryVault extends DurableObject<Env> {
       flagged: s.flagged,
       stale_projects: s.stale_projects,
       index: s.index,
-      queues: { area_jobs, merge_jobs, tag_jobs, dirty_summaries },
+      queues: { area_jobs, merge_jobs, tag_jobs, session_digest_jobs, dirty_summaries },
       last_cleanup: s.last_cleanup,
     };
   }
@@ -993,6 +1062,7 @@ export class MemoryVault extends DurableObject<Env> {
     const area_jobs = jobStats(this.sql, "area", AREA_JOB_MAX_ATTEMPTS);
     const merge_jobs = jobStats(this.sql, "merge", MERGE_JOB_MAX_ATTEMPTS);
     const tag_jobs = jobStats(this.sql, "tag", TAG_JOB_MAX_ATTEMPTS);
+    const session_digest_jobs = jobStats(this.sql, "session_digest", SESSION_DIGEST_MAX_ATTEMPTS);
     const embedding_drift = Number(this.sql.exec(
       `SELECT COUNT(*) AS n FROM memories WHERE status IN ('active','proposed') AND (embedding IS NULL OR embedded_hash IS NULL OR embedded_hash != content_hash)`,
     ).one().n);
@@ -1000,7 +1070,10 @@ export class MemoryVault extends DurableObject<Env> {
       `SELECT COUNT(*) AS n FROM areas a WHERE (a.summary_dirty = 1 OR a.summary IS NULL) AND (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?`,
       AREA_SUMMARY_MIN_MEMORIES,
     ).one().n);
-    const ok = s.index.failing === 0 && area_jobs.stuck === 0 && merge_jobs.stuck === 0 && tag_jobs.stuck === 0 && embedding_drift === 0;
+    const staged = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM staged_candidates`).one().n);
+    const sessions_pending = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM sessions WHERE status = 'pending'`).one().n);
+    const ok = s.index.failing === 0 && area_jobs.stuck === 0 && merge_jobs.stuck === 0 && tag_jobs.stuck === 0
+      && session_digest_jobs.stuck === 0 && embedding_drift === 0;
     return {
       ok,
       checked_at: now(),
@@ -1008,8 +1081,11 @@ export class MemoryVault extends DurableObject<Env> {
       area_jobs,
       merge_jobs,
       tag_jobs,
+      session_digest_jobs,
       embedding_drift,
       dirty_summaries,
+      sessions_pending,
+      staged,
       content_debt: {
         proposed: Number(s.counts.proposed ?? 0),
         conflicts: s.conflicts,
@@ -1026,9 +1102,10 @@ export class MemoryVault extends DurableObject<Env> {
       const area = resetFailingJobs(this.sql, "area");
       const merge = resetFailingJobs(this.sql, "merge");
       const tag = resetFailingJobs(this.sql, "tag");
-      this.audit("doctor_repair", null, actor, { action, reset: { index: idx, area, merge, tag } });
+      const session_digest = resetFailingJobs(this.sql, "session_digest");
+      this.audit("doctor_repair", null, actor, { action, reset: { index: idx, area, merge, tag, session_digest } });
       await this.scheduleAlarm();
-      return { ok: true, action, reset: { index: idx, area, merge, tag } };
+      return { ok: true, action, reset: { index: idx, area, merge, tag, session_digest } };
     }
     if (action === "reembed_missing") {
       const ids = this.sql.exec(

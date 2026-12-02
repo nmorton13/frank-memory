@@ -96,6 +96,9 @@ export function createVault(opts: { approvalMode?: "review" | "auto"; db?: Datab
     /** Answers of the entity tag extraction model, by prompt. Returns [] by default. */
     tag: (_prompt: string): string => "[]",
     tagCalls: 0,
+    /** Answers of the session digest model, by prompt. Returns [] by default. */
+    digest: (_prompt: string): string => "[]",
+    digestCalls: 0,
     chatDown: false, chatCalls: 0, prompts: [] as string[],
   };
 
@@ -123,6 +126,13 @@ export function createVault(opts: { approvalMode?: "review" | "auto"; db?: Datab
         state.tagCalls++;
         if (state.chatDown) throw new Error("AI unavailable");
         return { response: state.tag(input.messages[0].content) };
+      }
+      if (input.messages?.[0].content.startsWith("You extract durable personal memory candidates")) {
+        state.digestCalls++;
+        if (state.chatDown) throw new Error("AI unavailable");
+        const prompt = input.messages[0].content;
+        state.prompts.push(prompt);
+        return { response: state.digest(prompt) };
       }
       if (input.messages && model === MERGE_MODEL) {
         state.chatCalls++;
@@ -188,9 +198,11 @@ export function createVault(opts: { approvalMode?: "review" | "auto"; db?: Datab
     areaJobs() { return db.prepare(`SELECT target_id AS memory_id, attempts, last_error FROM jobs WHERE kind = 'area'`).all() as any[]; },
     mergeJobs() { return db.prepare(`SELECT target_id AS memory_id, attempts, last_error FROM jobs WHERE kind = 'merge'`).all() as any[]; },
     tagJobs() { return db.prepare(`SELECT target_id AS memory_id, attempts, last_error FROM jobs WHERE kind = 'tag'`).all() as any[]; },
+    sessionDigestJobs() { return db.prepare(`SELECT target_id AS session_id, attempts, last_error FROM jobs WHERE kind = 'session_digest'`).all() as any[]; },
     /** Make every queued area job due now. */
     makeAreaJobsDue() { db.prepare(`UPDATE jobs SET next_at = ? WHERE kind = 'area'`).run(new Date(0).toISOString()); },
     makeTagJobsDue() { db.prepare(`UPDATE jobs SET next_at = ? WHERE kind = 'tag'`).run(new Date(0).toISOString()); },
+    makeSessionDigestJobsDue() { db.prepare(`UPDATE jobs SET next_at = ? WHERE kind = 'session_digest'`).run(new Date(0).toISOString()); },
     db,
     vectors: vectorsById,
     /** Pin the embedding returned for an exact text. */
