@@ -3,10 +3,16 @@ import { MEMORY_STATUSES, MEMORY_TYPES } from "./core";
 import { normalizeArea } from "./areas";
 
 /** How long history is kept before the daily cleanup removes it. 0 = keep forever. */
-export const RETENTION_KEYS = ["superseded_days", "rejected_days", "audit_days"] as const;
+export const RETENTION_KEYS = ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"] as const;
 export type RetentionKey = (typeof RETENTION_KEYS)[number];
 export type Retention = Record<RetentionKey, number>;
-export const RETENTION_DEFAULTS: Retention = { superseded_days: 365, rejected_days: 30, audit_days: 365 };
+export const RETENTION_DEFAULTS: Retention = {
+  superseded_days: 365, rejected_days: 30, audit_days: 365,
+  /** Raw session dumps expire after ~60 days. */
+  session_days: 60,
+  /** Staged digest candidates with no promotion hard-delete after ~21 days (no exclusion row). */
+  staged_days: 21,
+};
 export const MAX_RETENTION_DAYS = 3650;
 
 /** ISO cutoff for a retention period, or null when the period is 0 (keep forever) or invalid. */
@@ -34,12 +40,24 @@ export interface BackupMemory {
   area?: string | null; area_source?: string | null; area_hint?: string | null;
   helpful_count?: number; harmful_count?: number; flagged_reason?: string | null; evergreen?: number | boolean;
   tags?: string[];
+  provenance?: string | null; seen_count?: number | null;
 }
 
 export interface BackupArea {
   name: string; aliases: string[]; description: string; created_by: string; created_at: string;
   embedding: string | null;
   summary?: string | null; summary_updated_at?: string | null;
+}
+
+export interface BackupSession {
+  id: string; content: string; source: string | null; content_hash: string;
+  status: string; created_at: string; digested_at: string | null;
+}
+
+export interface BackupStaged {
+  id: string; content: string; type: string; provenance: string; score: number; seen_count: number;
+  session_id: string | null; content_hash: string; embedding: string | null;
+  created_at: string; updated_at: string;
 }
 
 export interface Backup {
@@ -52,6 +70,10 @@ export interface Backup {
   batches: { id: string; source: string | null; added: number; created_at: string; undone_at: string | null }[];
   audit: { action: string; memory_id: string | null; actor: string | null; details: string | null; timestamp: string }[];
   areas?: BackupArea[];
+  /** Optional: raw session dumps (absent in older backups). */
+  sessions?: BackupSession[];
+  /** Optional: staged digest candidates (absent in older backups). */
+  staged_candidates?: BackupStaged[];
 }
 
 /** Validate an uploaded backup. Returns the backup, or an error naming the first problem found. */
@@ -72,19 +94,24 @@ export function parseBackup(x: unknown): { backup: Backup } | { error: string } 
   const optCount = (v: unknown) => v === null || v === undefined || (Number.isInteger(v) && (v as number) >= 0);
   const optFlag = (v: unknown) => v === null || v === undefined || typeof v === "boolean" || v === 0 || v === 1;
   const optTags = (v: unknown) => v === null || v === undefined || (Array.isArray(v) && v.every(str));
+  const optProv = (v: unknown) => v === null || v === undefined || typeof v === "string";
   const problem =
     list("memories", (m) => id(m.id) && str(m.content) && m.content.trim() && STORED_TYPES.includes(m.type) &&
       (MEMORY_STATUSES as readonly string[]).includes(m.status) && str(m.created_at) && str(m.updated_at) &&
       [m.source, m.content_hash, m.source_date, m.confirmed_at, m.embedded_hash, m.embedding,
-        m.area, m.area_source, m.area_hint, m.flagged_reason].every(opt) &&
+        m.area, m.area_source, m.area_hint, m.flagged_reason, m.provenance].every(opt) &&
       [m.supersedes, m.batch_id, m.similar_to].every(optId) &&
-      optCount(m.helpful_count) && optCount(m.harmful_count) && optFlag(m.evergreen) && optTags(m.tags)) ??
+      optCount(m.helpful_count) && optCount(m.harmful_count) && optCount(m.seen_count) && optFlag(m.evergreen) && optTags(m.tags) && optProv(m.provenance)) ??
     (o.areas === undefined ? null : list("areas", (a) => areaName(a.name) && Array.isArray(a.aliases) && a.aliases.every(str) && str(a.description) &&
       str(a.created_by) && str(a.created_at) && [a.embedding, a.summary, a.summary_updated_at].every(opt))) ??
     list("exclusions", (e) => id(e.id) && str(e.pattern_hash) && str(e.created_at) && opt(e.description)) ??
     list("batches", (b) => id(b.id) && str(b.created_at) && Number.isInteger(b.added) && opt(b.source) && opt(b.undone_at)) ??
     list("guide_history", (g) => Number.isInteger(g.version) && str(g.content) && str(g.updated_at) && opt(g.actor)) ??
-    list("audit", (a) => str(a.action) && str(a.timestamp) && opt(a.memory_id) && opt(a.actor) && opt(a.details));
+    list("audit", (a) => str(a.action) && str(a.timestamp) && opt(a.memory_id) && opt(a.actor) && opt(a.details)) ??
+    (o.sessions === undefined ? null : list("sessions", (s) => id(s.id) && str(s.content) && str(s.content_hash) && str(s.status) && str(s.created_at) && opt(s.source) && opt(s.digested_at))) ??
+    (o.staged_candidates === undefined ? null : list("staged_candidates", (s) => id(s.id) && str(s.content) && str(s.type) && str(s.provenance) &&
+      Number.isInteger(s.score) && Number.isInteger(s.seen_count) && str(s.content_hash) && str(s.created_at) && str(s.updated_at) &&
+      opt(s.session_id) && opt(s.embedding)));
   if (problem) return { error: problem };
   if (!o.guide || !str(o.guide.content) || !o.guide.content.trim() || !Number.isInteger(o.guide.version) || !str(o.guide.updated_at)) return { error: "guide is malformed" };
   if (!o.settings || typeof o.settings !== "object" || !Object.values(o.settings).every(str)) return { error: "settings must map names to strings" };

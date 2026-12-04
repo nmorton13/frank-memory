@@ -18,6 +18,10 @@ export interface Memory {
   helpful_count: number; harmful_count: number; flagged_reason: string | null; evergreen: number;
   /** Lightweight cross-area entity/topic tags (normalized kebab-case). */
   tags?: string[];
+  /** Session-digest provenance (null for ordinary writes). */
+  provenance?: string | null;
+  /** How often a staged candidate was seen before promotion (null for ordinary writes). */
+  seen_count?: number | null;
 }
 export interface RecallWhy {
   bucket: "search" | "area" | "area_prefs" | "general" | "general_prefs";
@@ -35,7 +39,7 @@ export interface RecallHit extends Memory {
 }
 export interface ListFilters { type?: string; status?: string; batch_id?: string; q?: string; area?: string; tag?: string; conflicts?: boolean; stale?: boolean; flagged?: boolean }
 
-export const COLS = "id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, tags, " +
+export const COLS = "id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, area, area_source, area_hint, helpful_count, harmful_count, flagged_reason, evergreen, tags, provenance, seen_count, " +
   "(SELECT s.content FROM memories s WHERE s.id = memories.similar_to) AS similar_content, " +
   "(SELECT s.status FROM memories s WHERE s.id = memories.similar_to) AS similar_status";
 
@@ -56,6 +60,8 @@ export const AREA_JOB_BATCH = 10, AREA_JOB_MAX_ATTEMPTS = 5;
 export const TAG_JOB_BATCH = 10, TAG_JOB_MAX_ATTEMPTS = 5, TAG_EXPANSION_MAX = 10;
 /** Background merge checks per alarm, and attempts before one is given up (both memories stay). */
 export const MERGE_JOB_BATCH = 5, MERGE_JOB_MAX_ATTEMPTS = 5, MERGE_MAX_WAIT_MS = 24 * 60 * 60_000;
+/** Session digest jobs per alarm, and attempts before giving up on a raw session dump. */
+export const SESSION_DIGEST_BATCH = 3, SESSION_DIGEST_MAX_ATTEMPTS = 5;
 /** Memories the owner confirmed, edited or placed in an area are never merged automatically. */
 export const UNTOUCHED = `confirmed_at IS NULL AND coalesce(area_source, '') != 'owner'
   AND NOT EXISTS (SELECT 1 FROM audit u WHERE u.memory_id = memories.id AND u.action = 'update' AND u.actor = 'ui')`;

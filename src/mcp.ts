@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { fillOwner, MAX_CONTENT_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MEMORY_STATUSES, MEMORY_TYPES, slimMemory, withClient } from "./helpers";
+import { fillOwner, MAX_CONTENT_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MAX_SESSION_LEN, MEMORY_STATUSES, MEMORY_TYPES, slimMemory, withClient } from "./helpers";
 import type { MemoryVault } from "./vault";
 
 type Vault = DurableObjectStub<MemoryVault>;
@@ -118,6 +118,15 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
     description: t("Like `remember`, but the memory is ALWAYS stored as 'proposed' for {owner's} review, even in auto mode. Use it when {owner} should look at a memory before it counts. In auto mode, prefer `remember` with 'Inferred: …' wording for ordinary inferences."),
     inputSchema: rememberShape,
   }, async (a) => json(await vault.remember({ ...a, source: src(a.source), status: "proposed", actor })));
+
+  server.registerTool("log_session", {
+    title: "Log session",
+    description: t("Buffer a short session dump (rough 3–5 bullet recap or stripped transcript) for background consolidation into durable memory candidates. No quality gate on ingest — the vault digests asynchronously, stages novel facts, and promotes only what earns Inbox review. Prefer this over remember for raw session noise. Secrets are rejected. Returns quickly with session_id."),
+    inputSchema: z.object({
+      content: z.string().min(1).max(MAX_SESSION_LEN).describe("Short session recap or stripped transcript (up to ~16KB). Prefer bullets of durable facts over full tool dumps."),
+      source: z.string().max(200).optional().describe("Where the dump came from, for example 'claude code session'"),
+    }),
+  }, async (a) => json(await vault.logSession({ content: a.content, source: src(a.source), actor })));
 
   server.registerTool("bulk_remember", {
     title: "Bulk import memories",

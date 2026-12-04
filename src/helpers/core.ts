@@ -136,9 +136,17 @@ export function looksLikeSecret(s: string): boolean {
  * 2,000 chars), so all of it is searchable by meaning. `source` leaves room for the " (via <client>)" suffix MCP adds.
  */
 export const MAX_CONTENT_LEN = 2000;
+/** Session dumps (hook/CLI) may be larger than a durable memory; digest extracts short facts. */
+export const MAX_SESSION_LEN = 16_384;
 export const MAX_SOURCE_LEN = 300;
 export const MAX_SOURCE_DATE_LEN = 40;
 export const MAX_GUIDE_LEN = 50_000;
+
+/** Provenance labels written by session digest onto staged/promoted rows. */
+export const SESSION_PROVENANCES = ["explicit_user", "observed_pattern", "inferred", "tool_result"] as const;
+export type SessionProvenance = (typeof SESSION_PROVENANCES)[number];
+export const isSessionProvenance = (t: unknown): t is SessionProvenance =>
+  typeof t === "string" && (SESSION_PROVENANCES as readonly string[]).includes(t);
 
 /** Checks the metadata stored next to a memory's content: too long, or looks like a secret. */
 export function metadataProblem(m: { source?: string | null; source_date?: string | null }): { kind: "invalid" | "secret"; error: string } | null {

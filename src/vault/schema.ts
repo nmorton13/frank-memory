@@ -1,4 +1,4 @@
-// Durable Object SQLite schema and idempotent v1..v15 migrations.
+// Durable Object SQLite schema and idempotent v1..v16 migrations.
 import type { Env } from "../env";
 import { defaultGuide } from "../guide";
 import { collapseVia } from "../helpers";
@@ -49,7 +49,7 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
   if (!cols.includes("similar_to")) sql.exec(`ALTER TABLE memories ADD COLUMN similar_to TEXT`);
   // v4..v14: unified background jobs table (replaces index_jobs, area_jobs, merge_jobs).
   sql.exec(`CREATE TABLE IF NOT EXISTS jobs (
-    kind TEXT NOT NULL CHECK (kind IN ('index','area','merge','tag')),
+    kind TEXT NOT NULL CHECK (kind IN ('index','area','merge','tag','session_digest')),
     target_id TEXT NOT NULL,
     seq INTEGER NOT NULL DEFAULT 1,
     reembed INTEGER NOT NULL DEFAULT 0,
@@ -204,5 +204,57 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
   if (addTags) {
     sql.exec(`INSERT OR IGNORE INTO jobs(kind, target_id, content_hash, attempts, next_at)
       SELECT 'tag', id, content_hash, 0, ? FROM memories WHERE status IN ('active','proposed')`, now());
+  }
+  // v16: session learning — raw sessions, staged candidates, session_digest jobs, provenance on memories.
+  sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    source TEXT,
+    content_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','digested','failed')),
+    created_at TEXT NOT NULL,
+    digested_at TEXT
+  )`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status, created_at)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS staged_candidates (
+    id TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'note' CHECK (type IN ('fact','preference','avoid','decision','task','note','project')),
+    provenance TEXT NOT NULL CHECK (provenance IN ('explicit_user','observed_pattern','inferred','tool_result')),
+    score INTEGER NOT NULL CHECK (score >= 0 AND score <= 8),
+    seen_count INTEGER NOT NULL DEFAULT 1,
+    session_id TEXT,
+    content_hash TEXT NOT NULL UNIQUE,
+    embedding BLOB,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_staged_hash ON staged_candidates(content_hash)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_staged_updated ON staged_candidates(updated_at)`);
+  const memCols16 = sql.exec(`PRAGMA table_info(memories)`).toArray().map((r) => r.name);
+  if (!memCols16.includes("provenance")) sql.exec(`ALTER TABLE memories ADD COLUMN provenance TEXT`);
+  if (!memCols16.includes("seen_count")) sql.exec(`ALTER TABLE memories ADD COLUMN seen_count INTEGER`);
+  // Widen jobs.kind CHECK to include session_digest (SQLite cannot ALTER CHECK).
+  const jobsSql = String(sql.exec(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'`).one().sql ?? "");
+  if (jobsSql && !jobsSql.includes("'session_digest'")) {
+    sql.exec(`
+      CREATE TABLE jobs_v16 (
+        kind TEXT NOT NULL CHECK (kind IN ('index','area','merge','tag','session_digest')),
+        target_id TEXT NOT NULL,
+        seq INTEGER NOT NULL DEFAULT 1,
+        reembed INTEGER NOT NULL DEFAULT 0,
+        content_hash TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_at TEXT NOT NULL,
+        last_error TEXT,
+        PRIMARY KEY (kind, target_id)
+      );
+      INSERT INTO jobs_v16(kind, target_id, seq, reembed, content_hash, attempts, next_at, last_error)
+        SELECT kind, target_id, seq, reembed, content_hash, attempts, next_at, last_error FROM jobs;
+      DROP TABLE jobs;
+      ALTER TABLE jobs_v16 RENAME TO jobs;
+      CREATE INDEX IF NOT EXISTS idx_jobs_due ON jobs(kind, next_at);
+    `);
   }
 }
