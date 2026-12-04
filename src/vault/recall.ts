@@ -5,7 +5,7 @@ import {
   CLEF_MAX, CLEF_MIN_RELEVANCE, CLEF_MODEL, CLEF_SEMANTIC_CANDIDATES, CLEF_TIMEOUT_MS, conflictQuestion, cosine,
   dominantArea, GENERAL_ALL_BUDGET_TOKENS, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES,
   keywordStrengths, MIN_SEMANTIC_SIM, normalizeArea, outcomePenalty, parseStoredTags, PROJECT_STALE_DAYS,
-  relevanceQuestion, resolveArea, sanitizeFtsQuery, scoreRecallHit, slimMemory, tagsNamedIn, TYPE_ORDER,
+  relevanceQuestion, repoFromSource, resolveArea, sanitizeFtsQuery, scoreRecallHit, slimMemory, tagsNamedIn, TYPE_ORDER,
   VECTORIZE_TIMEOUT_MS, withTimeout,
 } from "../helpers";
 import { listKnownTags } from "./tagging";
@@ -95,10 +95,10 @@ export async function recallMemories(
   const general = wholeArea(deps.sql, input, null, GENERAL_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, staleDays);
   if (general || input.type) add("general", "general", general);
   else {
-    const prefs = wholeArea(deps.sql, { ...input, types: ["preference", "avoid"] }, null, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES, staleDays);
+    const prefs = wholeArea(deps.sql, { ...input, types: ["preference", "avoid"] }, null, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES, staleDays, area);
     if (prefs) add("general preferences", "general_prefs", prefs);
     else {
-      const some = preferencesThatFit(deps.sql, input, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES, staleDays);
+      const some = preferencesThatFit(deps.sql, input, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES, staleDays, area);
       for (const m of some.rows) if (!seen.has(m.id)) { seen.add(m.id); results.push(attachWhy(m, "general_prefs")); }
       partial.push(`general preferences: ${some.rows.length} of ${some.total} (confirmed first, then newest)`);
     }
@@ -115,13 +115,22 @@ export async function recallMemories(
   };
 }
 
-function preferencesThatFit(sql: SqlStorage, input: { status?: string }, budgetTokens: number, maxRows: number, staleDays: number): { rows: Memory[]; total: number } {
+/** True when a general preference's source explicitly names a different repo than the recall's target area. */
+function isOtherRepoPref(m: Memory, targetArea?: string | null): boolean {
+  if (!targetArea) return false;
+  const repo = repoFromSource(m.source);
+  return !!repo && repo !== targetArea;
+}
+
+function preferencesThatFit(sql: SqlStorage, input: { status?: string }, budgetTokens: number, maxRows: number, staleDays: number, targetArea?: string | null): { rows: Memory[]; total: number } {
   const w = `${input.status ? "status = ?" : "status IN ('active','proposed')"} AND area IS NULL AND type IN ('preference','avoid')`;
   const args: unknown[] = input.status ? [input.status] : [];
-  const total = Number(sql.exec(`SELECT COUNT(*) AS c FROM memories WHERE ${w}`, ...args).one().c);
+  const all = (sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY (confirmed_at IS NULL), updated_at DESC`, ...args).toArray() as unknown as Memory[])
+    .filter((m) => !isOtherRepoPref(m, targetArea));
+  const total = all.length;
   const rows: Memory[] = [];
   let used = 0;
-  for (const m of sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY (confirmed_at IS NULL), updated_at DESC LIMIT ?`, ...args, maxRows).toArray() as unknown as Memory[]) {
+  for (const m of all.slice(0, maxRows)) {
     used += JSON.stringify(slimMemory(m, { staleDays })).length;
     if (used > budgetTokens * 4) break;
     rows.push(m);
@@ -136,6 +145,7 @@ function wholeArea(
   budgetTokens: number,
   maxRows = AREA_ALL_MAX_MEMORIES,
   staleDays = PROJECT_STALE_DAYS,
+  targetArea?: string | null,
 ): Memory[] | null {
   const where = [input.status ? "status = ?" : "status IN ('active','proposed')", area ? "area = ?" : "area IS NULL"];
   const args: unknown[] = input.status ? [input.status] : [];
@@ -149,9 +159,13 @@ function wholeArea(
   }
   const w = where.join(" AND ");
   const budget = budgetTokens * 4;
-  const stat = sql.exec(`SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(content)), 0) AS n FROM memories WHERE ${w}`, ...args).one();
-  if (Number(stat.c) > maxRows || Number(stat.n) > budget) return null;
-  const rows = sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY updated_at DESC`, ...args).toArray() as unknown as Memory[];
+  if (!targetArea) {
+    const stat = sql.exec(`SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(content)), 0) AS n FROM memories WHERE ${w}`, ...args).one();
+    if (Number(stat.c) > maxRows || Number(stat.n) > budget) return null;
+  }
+  const raw = sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY updated_at DESC`, ...args).toArray() as unknown as Memory[];
+  const rows = area === null && targetArea ? raw.filter((m) => !isOtherRepoPref(m, targetArea)) : raw;
+  if (rows.length > maxRows) return null;
   if (rows.reduce((n, m) => n + JSON.stringify(slimMemory(m, { staleDays })).length, 0) > budget) return null;
   const rank = (t: string) => (TYPE_ORDER.includes(t) ? TYPE_ORDER.indexOf(t) : TYPE_ORDER.length);
   return rows.sort((a, b) => rank(a.type) - rank(b.type));
@@ -229,10 +243,25 @@ export async function searchMemories(
     const loose = [...sims.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id).filter(eligible).slice(0, CLEF_SEMANTIC_CANDIDATES);
     const baseIds = [...new Set([...loose, ...[...keyword.keys()].filter(eligible)])];
     // 1-hop cross-area tag expansion: pull memories sharing tags named in the query or on the top hits into Clef's pool.
-    const seedTags = new Set<string>(tagsNamedIn(query, listKnownTags(deps.sql, 200)));
+    // Skip overly broad tags (>25% of live memories once the vault has >=20) so universal tags (e.g. owner nicknames) don't add noise.
+    const liveCount = Number(deps.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE status IN ('active','proposed')`).one().n);
+    const maxTagFreq = liveCount >= 20 ? Math.max(5, Math.floor(liveCount * 0.25)) : Number.MAX_SAFE_INTEGER;
+    const rawSeedTags = new Set<string>(tagsNamedIn(query, listKnownTags(deps.sql, 200)));
     for (const id of baseIds.slice(0, 5)) {
       const m = rows.get(id);
-      if (m) for (const t of parseStoredTags(m.tags)) seedTags.add(t);
+      if (m) for (const t of parseStoredTags(m.tags)) rawSeedTags.add(t);
+    }
+    const seedTags = new Set<string>();
+    if (rawSeedTags.size) {
+      const rawList = [...rawSeedTags].slice(0, 20);
+      const ph = rawList.map(() => "?").join(",");
+      for (const r of deps.sql.exec(
+        `SELECT mt.tag, COUNT(*) AS n FROM memory_tags mt JOIN memories m ON m.id = mt.memory_id
+         WHERE mt.tag IN (${ph}) AND m.status IN ('active','proposed') GROUP BY mt.tag`,
+        ...rawList,
+      )) {
+        if (Number(r.n) <= maxTagFreq) seedTags.add(r.tag as string);
+      }
     }
     const tagExpanded = new Set<string>();
     const tagMatched = new Set<string>();

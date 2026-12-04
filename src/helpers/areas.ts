@@ -138,7 +138,7 @@ Memory:
 ${content}
 """
 
-Is this memory about the area "${area.name}" itself? Answer "yes" or "no" and nothing else. Answer "no" if it only mentions "${area.name}" in passing, or is about the owner, another project, or something with a similar name.`;
+Is this memory about the area "${area.name}" itself? Answer "yes" or "no" and nothing else. Answer "no" if it only mentions "${area.name}" in passing, or is about the owner, a different project/repo/app, or something with a similar name, even if the general topics sound similar.`;
 }
 
 export function areaPreferencePrompt(content: string, area: { name: string; description: string }): string {
@@ -158,12 +158,12 @@ export function areaDescriptionPrompt(name: string, samples: string[]): string {
   return `These memories from a personal memory vault belong to the area "${name}":
 ${samples.map((s) => `- ${s.slice(0, 300)}`).join("\n")}
 
-Write one short line (under 15 words) listing the topics the area "${name}" covers, for example "Garden: vegetable beds, watering schedule, pests". Don't mention the owner or any person by name. Reply with the line only.`;
+Write one short line (under 15 words) naming what "${name}" specifically is (its product, app, domain, or purpose), for example "Garden: backyard vegetable beds, watering schedule, pests". Avoid generic phrases like "project management", "feature development", or "deployment decisions" that could match other projects. Don't mention the owner or any person by name. Reply with the line only.`;
 }
 
 /** Living summaries are generated in the background for areas with at least this many live memories. */
 export const AREA_SUMMARY_MIN_MEMORIES = 5;
-export const AREA_SUMMARY_MAX_CHARS = 1_200;
+export const AREA_SUMMARY_MAX_CHARS = 2_000;
 export const SUMMARY_MODEL = AREA_MODEL;
 
 export function areaSummaryPrompt(name: string, description: string, memories: { type: string; content: string; updated_at?: string }[]): string {
@@ -177,7 +177,12 @@ Write 4 to 8 concise bullet points covering the current state, key decisions, im
 }
 
 export function cleanAreaSummary(text: string): string {
-  return text.trim().replace(/^```[^\n]*\n?/, "").replace(/\n?```$/, "").trim().slice(0, AREA_SUMMARY_MAX_CHARS);
+  const cleaned = text.trim().replace(/^```[^\n]*\n?/, "").replace(/\n?```$/, "").trim();
+  if (cleaned.length <= AREA_SUMMARY_MAX_CHARS) return cleaned;
+  // Trim on the last complete line boundary so summaries never cut off mid-sentence.
+  const slice = cleaned.slice(0, AREA_SUMMARY_MAX_CHARS);
+  const cut = slice.lastIndexOf("\n");
+  return (cut > 200 ? slice.slice(0, cut) : slice).trim();
 }
 
 /**

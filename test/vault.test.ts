@@ -1641,4 +1641,22 @@ describe("lightweight cross-area entity tags", () => {
     expect((await h3.vault.restore(legacy)).ok).toBe(true);
     expect((await h3.vault.getMemory(m.id as string))?.tags).toEqual([]);
   });
+
+  it("excludes other-repo general preferences from general_prefs during area-scoped recall", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    // Create >20 general facts so recall falls back to general_prefs instead of loading all general memories
+    for (let i = 0; i < 22; i++) {
+      await h.vault.remember({ content: `General background note ${i} about Sam's hobbies.`, type: "fact", actor: "ui" });
+    }
+    const trueGen = await h.vault.remember({ content: "Sam prefers concise technical explanations.", type: "preference", source: "claude chat", actor: "ui" });
+    const otherRepo = await h.vault.remember({ content: "Seedship economy rules should be discoverable.", type: "preference", source: "claude-code: repo seedship (via Claude)", actor: "ui" });
+    const inArea = await h.vault.remember({ content: "frank-memory uses Cloudflare Workers.", type: "fact", actor: "ui" });
+    await h.vault.setMemoryArea(inArea.id as string, "frank-memory", "ui");
+
+    const res = await h.vault.recall({ query: "frank-memory", area: "frank-memory", complete: true });
+    const ids = res.results.map((r) => r.id);
+    expect(ids).toContain(inArea.id);
+    expect(ids).toContain(trueGen.id);
+    expect(ids).not.toContain(otherRepo.id);
+  });
 });

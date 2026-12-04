@@ -275,7 +275,7 @@ export async function summarizeAreas(deps: Pick<AreaDeps, "sql" | "env">, onlyAr
     try {
       const r = await withTimeout(env.AI.run(SUMMARY_MODEL as any, {
         messages: [{ role: "user", content: areaSummaryPrompt(a.name, a.description, mems) }],
-        max_tokens: 320, temperature: 0,
+        max_tokens: 450, temperature: 0,
       }), AI_TIMEOUT_MS, "area summary");
       const summary = cleanAreaSummary(chatText(r));
       if (!summary) continue;

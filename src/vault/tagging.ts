@@ -1,6 +1,6 @@
 // Lightweight cross-area entity tagging: background extraction via TAG_MODEL and memory_tags index management.
 import type { Env } from "../env";
-import { AI_TIMEOUT_MS, chatText, normalizeTagList, parseTags, TAG_MODEL, tagExtractPrompt, withTimeout } from "../helpers";
+import { AI_TIMEOUT_MS, chatText, normalizeTagList, ownerTagBlocklist, parseTags, TAG_MODEL, tagExtractPrompt, withTimeout } from "../helpers";
 import { deleteJob, dueJobs, enqueueHashJob, failJob } from "./jobs";
 import { TAG_JOB_BATCH, TAG_JOB_MAX_ATTEMPTS } from "./types";
 
@@ -44,7 +44,8 @@ export async function tagInBackground(deps: TagDeps): Promise<number> {
   const { sql, env } = deps;
   const jobs = dueJobs(sql, "tag", TAG_JOB_BATCH);
   if (!jobs.length) return 0;
-  const known = listKnownTags(sql, 60);
+  const exclude = ownerTagBlocklist(env.OWNER_NAME);
+  const known = listKnownTags(sql, 60).filter((t) => !exclude.has(t));
   let tagged = 0;
   for (const j of jobs) {
     const id = j.target_id, hash = j.content_hash ?? "";
@@ -55,10 +56,10 @@ export async function tagInBackground(deps: TagDeps): Promise<number> {
     }
     try {
       const r = await withTimeout(env.AI.run(TAG_MODEL as any, {
-        messages: [{ role: "user", content: tagExtractPrompt(m.content as string, known) }],
+        messages: [{ role: "user", content: tagExtractPrompt(m.content as string, known, env.OWNER_NAME) }],
         max_tokens: 60, temperature: 0,
       }), AI_TIMEOUT_MS, "tag model");
-      const tags = parseTags(chatText(r));
+      const tags = parseTags(chatText(r), exclude);
       if (!tags) throw new Error("tag model gave no usable answer");
       const cur = sql.exec(`SELECT content_hash, status FROM memories WHERE id = ?`, id).toArray()[0];
       if (cur && cur.content_hash === hash && (cur.status === "active" || cur.status === "proposed")) {

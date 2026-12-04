@@ -1,7 +1,7 @@
-// Durable Object SQLite schema and idempotent v1..v16 migrations.
+// Durable Object SQLite schema and idempotent v1..v17 migrations.
 import type { Env } from "../env";
 import { defaultGuide } from "../guide";
-import { collapseVia } from "../helpers";
+import { collapseVia, ownerTagBlocklist, parseStoredTags } from "../helpers";
 import { now } from "./types";
 
 export interface MigrationHooks {
@@ -256,5 +256,22 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
       ALTER TABLE jobs_v16 RENAME TO jobs;
       CREATE INDEX IF NOT EXISTS idx_jobs_due ON jobs(kind, next_at);
     `);
+  }
+  // v17: strip owner-name and newly-blocked generic tags (e.g. "agent") from existing memories.
+  const ownerExcl = ownerTagBlocklist(env.OWNER_NAME);
+  const badTags = [...ownerExcl, "agent", "agents", "assistant"];
+  if (badTags.length) {
+    const ph = badTags.map(() => "?").join(",");
+    const affected = sql.exec(`SELECT DISTINCT memory_id FROM memory_tags WHERE tag IN (${ph})`, ...badTags).toArray();
+    if (affected.length) {
+      sql.exec(`DELETE FROM memory_tags WHERE tag IN (${ph})`, ...badTags);
+      for (const r of affected) {
+        const id = r.memory_id as string;
+        const m = sql.exec(`SELECT tags FROM memories WHERE id = ?`, id).toArray()[0];
+        if (!m) continue;
+        const cleaned = parseStoredTags(m.tags, ownerExcl);
+        sql.exec(`UPDATE memories SET tags = ? WHERE id = ?`, JSON.stringify(cleaned), id);
+      }
+    }
   }
 }

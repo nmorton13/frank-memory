@@ -434,16 +434,26 @@ describe("outcome feedback, avoid type & MMR", () => {
 
 describe("entity tags (cross-area links)", () => {
   it("normalizes concrete tags, rejects generic words, and parses JSON arrays safely", async () => {
-    const { normalizeTag, parseTags, tagsNamedIn } = await import("../src/helpers");
+    const { normalizeTag, ownerTagBlocklist, parseTags, tagsNamedIn } = await import("../src/helpers");
     expect(normalizeTag("Mac Mini")).toBe("mac-mini");
     expect(normalizeTag("Cloudflare.com")).toBe("cloudflare");
     expect(normalizeTag("project")).toBeNull();
+    expect(normalizeTag("agent")).toBeNull();
     expect(normalizeTag("a")).toBeNull();
-    expect(parseTags('```json\n["Mac Mini", "Tailscale", "project", "tailscale", "Vitest", "Node", "Extra"]\n```'))
+    const excl = ownerTagBlocklist("Sam Rivera");
+    expect(parseTags('```json\n["Sam", "Sam Rivera", "Mac Mini", "Tailscale", "project", "tailscale", "Vitest", "Node", "Extra"]\n```', excl))
       .toEqual(["mac-mini", "tailscale", "vitest", "node"]);
     expect(parseTags("[]")).toEqual([]);
     expect(parseTags("not json at all")).toBeNull();
     expect(tagsNamedIn("What runs on my mac mini with tailscale?", ["mac-mini", "tailscale", "docker"]))
       .toEqual(["mac-mini", "tailscale"]);
+  });
+
+  it("trims oversized area summaries on a line boundary instead of mid-sentence", async () => {
+    const { AREA_SUMMARY_MAX_CHARS, cleanAreaSummary } = await import("../src/helpers");
+    const long = Array.from({ length: 40 }, (_, i) => `- Bullet ${i + 1}: ${"x".repeat(80)}`).join("\n");
+    const out = cleanAreaSummary(long);
+    expect(out.length).toBeLessThanOrEqual(AREA_SUMMARY_MAX_CHARS);
+    expect(out.endsWith("x".repeat(80))).toBe(true);
   });
 });
