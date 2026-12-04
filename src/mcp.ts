@@ -187,6 +187,24 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
     }),
   }, async ({ id, signal, reason }) => json(await vault.reportOutcome(id, signal, { reason, actor })));
 
+  server.registerTool("set_memory_area", {
+    title: "Set memory area",
+    description: t("Move a memory to a different area (or 'general' / null for no area) and lock that choice against automatic relabeling. Creates the area if it doesn't exist yet. Only call this when {owner} asks you to re-file or fix a misfiled memory's area—do not reorganize areas unprompted."),
+    inputSchema: z.object({
+      id: z.string().min(1).describe("Memory id to re-file"),
+      area: z.string().max(60).nullable().describe("Target area name (e.g. 'frank-cloud', 'hermes'), or 'general' / null for no area"),
+    }),
+  }, async ({ id, area }) => json(await vault.setMemoryArea(id, area, actor)));
+
+  server.registerTool("refresh_area_summary", {
+    title: "Refresh area summary",
+    description: t("Regenerate an area's living summary immediately (and optionally its one-line description with refresh_description: true). Useful after re-filing memories or when an area's summary looks stale or inaccurate."),
+    inputSchema: z.object({
+      area: z.string().min(1).max(60).describe("Area name to refresh"),
+      refresh_description: z.boolean().optional().describe("Also regenerate the area's one-line description and embedding"),
+    }),
+  }, async ({ area, refresh_description }) => json(await vault.refreshAreaSummary(area, actor, { refreshDescription: !!refresh_description })));
+
   server.registerTool("forget", {
     title: "Forget",
     description: t("Permanently delete memories when {owner} explicitly asks you to forget something. Use `id`, or `query` (an exact case-insensitive phrase). With `query`, ALWAYS call with dry_run=true first, show {owner} the matches, then call again without dry_run. A phrase forgets at most 50 memories per call; if `remaining` is above 0, more matches exist, so preview and confirm the next set the same way, and never report the topic as fully forgotten until `remaining` is 0. Records a content-free exclusion so the same text is never re-imported; it blocks only the same wording (ignoring case and spacing), not a paraphrase, so tell {owner} that too. This does not reach other hosts' native memory, so tell {owner} that."),

@@ -77,7 +77,7 @@ export class MemoryVault extends DurableObject<Env> {
   private promoteAreas(run?: string, relabel = false) { doPromoteAreas(this.areaDeps(), run, relabel); }
   private relabelAreas(run: string) { doRelabelAreas(this.areaDeps(), run); }
   private summarizeAreas(onlyArea?: string) { return doSummarizeAreas({ sql: this.sql, env: this.env }, onlyArea); }
-  async refreshAreaSummary(name: string, actor = "ui") { return doRefreshAreaSummary(this.areaDeps(), name, actor); }
+  async refreshAreaSummary(name: string, actor = "ui", opts?: { refreshDescription?: boolean }) { return doRefreshAreaSummary(this.areaDeps(), name, actor, opts); }
   async setMemoryArea(id: string, area: string | null, actor = "ui") { return doSetMemoryArea(this.areaDeps(), id, area, actor); }
   async mergeArea(from: string, into: string, actor = "ui") { return doMergeArea(this.areaDeps(), from, into, actor); }
   async removeArea(name: string, actor = "ui") { return doRemoveArea(this.areaDeps(), name, actor); }

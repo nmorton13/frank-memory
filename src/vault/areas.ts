@@ -286,15 +286,22 @@ export async function summarizeAreas(deps: Pick<AreaDeps, "sql" | "env">, onlyAr
   return updated;
 }
 
-export async function refreshAreaSummary(deps: AreaDeps, name: string, actor = "ui") {
+export async function refreshAreaSummary(deps: AreaDeps, name: string, actor = "ui", opts: { refreshDescription?: boolean } = {}) {
   const canonical = normalizeArea(name);
   if (!canonical || !deps.sql.exec(`SELECT 1 FROM areas WHERE name = ?`, canonical).toArray().length)
     return { ok: false, error: "area not found" };
+  if (opts.refreshDescription) {
+    deps.sql.exec(`UPDATE areas SET description = '', embedding = NULL WHERE name = ?`, canonical);
+    await describeAreas(deps);
+  }
   markAreaSummaryDirty(deps.sql, canonical);
   const updated = await summarizeAreas(deps, canonical);
-  const row = deps.sql.exec(`SELECT summary, summary_updated_at FROM areas WHERE name = ?`, canonical).one();
-  deps.audit("area_summary_refresh", null, actor, { area: canonical, updated: updated > 0 });
-  return { ok: true, area: canonical, summary: (row.summary as string | null) ?? null, summary_updated_at: (row.summary_updated_at as string | null) ?? null };
+  const row = deps.sql.exec(`SELECT description, summary, summary_updated_at FROM areas WHERE name = ?`, canonical).one();
+  deps.audit("area_summary_refresh", null, actor, { area: canonical, updated: updated > 0, ...(opts.refreshDescription ? { refresh_description: true } : {}) });
+  return {
+    ok: true, area: canonical, description: (row.description as string) || null,
+    summary: (row.summary as string | null) ?? null, summary_updated_at: (row.summary_updated_at as string | null) ?? null,
+  };
 }
 
 export async function setMemoryArea(deps: AreaDeps, id: string, area: string | null, actor = "ui") {
