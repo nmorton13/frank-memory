@@ -1,0 +1,15 @@
+node_modules/
+.wrangler/
+dist/
+.dev.vars
+.env
+.env.*
+*.log
+.DS_Store
+docs/
+wrangler.local.jsonc
+frank-memory-backup-*.json
+frank-memory-*.md
+*.sqlite
+*.sqlite3
+*.db

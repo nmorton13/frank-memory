@@ -1,0 +1,835 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>frank-memory</title>
+<style>
+  :root {
+    --bg:#fafafa; --card:#fff; --b:#e5e7eb; --t:#111827; --m:#6b7280; --a:#2563eb; --a-t:#fff;
+    --pill-bg:#eef2ff; --pill-t:#3730a3; --prop-bg:#fef3c7; --prop-t:#92400e; --muted-bg:#f3f4f6;
+    --sim-bg:#fffbeb; --sim-b:#f59e0b; --area-bg:#ecfdf5; --area-t:#065f46; --danger:#b91c1c;
+    --sum-bg:#f8fafc; --diff-add:#dcfce7; --diff-add-t:#166534; --diff-del:#fee2e2; --diff-del-t:#991b1b;
+    --focus-ring:#93c5fd;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#0f172a; --card:#1e293b; --b:#334155; --t:#f1f5f9; --m:#94a3b8; --a:#3b82f6; --a-t:#fff;
+      --pill-bg:#1e1b4b; --pill-t:#c7d2fe; --prop-bg:#451a03; --prop-t:#fde68a; --muted-bg:#334155;
+      --sim-bg:#422006; --sim-b:#d97706; --area-bg:#064e3b; --area-t:#a7f3d0; --danger:#f87171;
+      --sum-bg:#0f172a; --diff-add:#052e16; --diff-add-t:#86efac; --diff-del:#450a0a; --diff-del-t:#fca5a5;
+      --focus-ring:#60a5fa;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.45 system-ui, -apple-system, sans-serif; margin: 0; color: var(--t); background: var(--bg); }
+  header { display:flex; align-items:center; gap:.75rem; padding:.75rem 1.5rem; background:var(--card); border-bottom:1px solid var(--b); position:sticky; top:0; z-index:4; flex-wrap:wrap }
+  header h1 { font-size:1.1rem; margin:0 } header .sp { flex:1 }
+  nav.tabs { display:flex; gap:.25rem; padding:0 1.5rem; background:var(--card); border-bottom:1px solid var(--b); position:sticky; top:51px; z-index:3; overflow-x:auto }
+  nav.tabs button { border:0; border-bottom:2px solid transparent; border-radius:0; background:transparent; padding:.6rem .9rem; color:var(--m); font-weight:500; white-space:nowrap }
+  nav.tabs button.active { color:var(--a); border-bottom-color:var(--a) }
+  nav.tabs button .badge { font-size:11px; padding:1px 6px; border-radius:99px; background:var(--prop-bg); color:var(--prop-t); margin-left:.35rem }
+  main { max-width: 1040px; margin: 0 auto; padding: 1rem 1.5rem 4rem; }
+  .tab-panel { display:none } .tab-panel.active { display:block }
+  section { background:var(--card); border:1px solid var(--b); border-radius:10px; padding:1rem 1.2rem; margin:1rem 0 }
+  h2 { font-size:1rem; margin:0 0 .6rem; display:flex; gap:.5rem; align-items:center; flex-wrap:wrap }
+  textarea, input, select { font: inherit; border:1px solid var(--b); border-radius:6px; padding:.4rem .55rem; background:var(--card); color:var(--t); }
+  textarea { width:100%; }
+  button { font: inherit; border:1px solid var(--b); background:var(--card); color:var(--t); border-radius:6px; padding:.35rem .7rem; cursor:pointer }
+  button:hover { opacity:.9 }
+  button.p { background:var(--a); color:var(--a-t); border-color:var(--a) } button.d { color:var(--danger) }
+  button.sm { font-size:12px; padding:.2rem .5rem }
+  .row { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap }
+  .mem { border-top:1px solid var(--b); padding:.65rem .35rem; border-radius:6px } .mem:first-child { border-top:0 }
+  .mem.kb-focus { outline:2px solid var(--focus-ring); outline-offset:-2px; }
+  .meta { color:var(--m); font-size:12px }
+  .pill { font-size:11px; padding:1px 7px; border-radius:99px; background:var(--pill-bg); color:var(--pill-t); display:inline-block }
+  .st-proposed { background:var(--prop-bg); color:var(--prop-t) }
+  .st-superseded,.st-rejected { background:var(--muted-bg); color:var(--m) }
+  .st-stale { background:var(--prop-bg); color:var(--prop-t) }
+  .muted { color:var(--m) } details summary { cursor:pointer }
+  .sim { margin:.4rem 0 0 .2rem; padding:.45rem .65rem; border-left:3px solid var(--sim-b); background:var(--sim-bg); font-size:13px; border-radius:0 6px 6px 0 }
+  .area { background:var(--area-bg); color:var(--area-t); cursor:pointer } .area.general { background:var(--muted-bg); color:var(--m) }
+  .summary-box { margin:.5rem 0; padding:.6rem .8rem; border:1px solid var(--b); border-radius:8px; background:var(--sum-bg); font-size:13px; white-space:pre-wrap }
+  .hist-box { margin:.45rem 0 0 .4rem; padding:.45rem .7rem; border-left:2px solid var(--b); font-size:12.5px }
+  .diff-box { font-family:ui-monospace,monospace; font-size:12px; border:1px solid var(--b); border-radius:8px; padding:.6rem; max-height:360px; overflow:auto; margin:.6rem 0; background:var(--sum-bg) }
+  .diff-add { background:var(--diff-add); color:var(--diff-add-t); white-space:pre-wrap }
+  .diff-del { background:var(--diff-del); color:var(--diff-del-t); white-space:pre-wrap }
+  .diff-ctx { color:var(--m); white-space:pre-wrap }
+  .kbd { font:11px ui-monospace,monospace; padding:1px 5px; border:1px solid var(--b); border-radius:4px; background:var(--muted-bg); color:var(--t) }
+  .toast { position:fixed; bottom:1rem; right:1rem; background:#111827; color:#fff; padding:.55rem .9rem; border-radius:6px; display:none; z-index:20 }
+  table.audit { width:100%; border-collapse:collapse; font-size:12.5px }
+  table.audit th, table.audit td { text-align:left; padding:.4rem .5rem; border-top:1px solid var(--b); vertical-align:top }
+  table.audit th { color:var(--m); font-weight:600; border-top:0 }
+</style>
+</head>
+<body>
+<header>
+  <h1>🧠 frank-memory</h1><span class="sp"></span>
+  <span id="counts" class="meta"></span>
+  <label class="row">Approval
+    <select id="mode"><option value="review">review</option><option value="auto">auto</option></select></label>
+  <button class="sm" onclick="exp('md')">Export MD</button><button class="sm" onclick="exp('json')">Export JSON</button>
+  <a href="/cdn-cgi/access/logout"><button class="sm" title="Sign out of Cloudflare Access in this browser">Sign out</button></a>
+</header>
+<nav class="tabs" role="tablist">
+  <button data-tab="inbox" class="active" onclick="showTab('inbox')">Inbox <span id="b_inbox" class="badge" style="display:none"></span></button>
+  <button data-tab="memories" onclick="showTab('memories')">Memories</button>
+  <button data-tab="areas" onclick="showTab('areas')">Areas</button>
+  <button data-tab="import" onclick="showTab('import')">Import &amp; Backup</button>
+  <button data-tab="activity" onclick="showTab('activity')">Activity</button>
+  <button data-tab="settings" onclick="showTab('settings')">Settings &amp; Guide</button>
+</nav>
+<main>
+  <!-- INBOX -->
+  <div id="tab-inbox" class="tab-panel active">
+    <section>
+      <h2>Pending approval <span id="pcount" class="pill st-proposed">0</span><span class="sp" style="flex:1"></span>
+        <span class="meta">Keys: <span class="kbd">j</span>/<span class="kbd">k</span> move · <span class="kbd">a</span> approve · <span class="kbd">r</span> reject · <span class="kbd">e</span> edit</span></h2>
+      <div id="pending" class="muted">Loading…</div>
+    </section>
+
+    <section>
+      <h2>Active conflicts <span id="ccount" class="pill st-proposed">0</span></h2>
+      <p class="meta" style="margin-top:0">Active memories that Clef flagged as potentially contradicting an existing memory. Keep one (superseding the other) or dismiss if both are valid.</p>
+      <div id="conflicts" class="muted">Loading…</div>
+    </section>
+
+    <section>
+      <h2>Flagged by agents <span id="fcount" class="pill st-rejected">0</span></h2>
+      <p class="meta" style="margin-top:0">Memories an agent reported as outdated, wrong, or misleading. Dismiss if still valid, edit to fix, or delete/reject.</p>
+      <div id="flagged" class="muted">Loading…</div>
+    </section>
+
+    <section>
+      <h2>Stale project memories <span id="scount" class="pill st-stale">0</span></h2>
+      <p class="meta" style="margin-top:0">Non-evergreen active <code>project</code> memories untouched for <span id="staledays-label">60</span>+ days. Confirm they are still current, mark evergreen so they never expire, edit, or delete outdated state.</p>
+      <div id="stale" class="muted">Loading…</div>
+    </section>
+  </div>
+
+  <!-- MEMORIES -->
+  <div id="tab-memories" class="tab-panel">
+    <section>
+      <h2>Memories</h2>
+      <div class="row">
+        <input id="q" placeholder="Search (hybrid recall)…" style="flex:1;min-width:220px">
+        <select id="ftype"><option value="">all types</option></select>
+        <select id="fstatus"><option value="">active+proposed</option><option>active</option><option>proposed</option><option>superseded</option><option>rejected</option></select>
+        <select id="farea" title="With a search, matches in this area rank first; without one, only this area is listed"><option value="">all areas</option><option value="general">general</option></select>
+        <label class="row meta" title="Run agent-style recall (Clef relevance judging + full area / summary / general preferences)"><input type="checkbox" id="agentview"> Agent view</label>
+        <button class="p" onclick="page=0;loadList()">Search</button>
+      </div>
+      <div id="recallmeta" style="margin-top:.5rem"></div>
+      <details style="margin:.6rem 0"><summary>Add a memory</summary>
+        <div class="row" style="margin-top:.4rem"><textarea id="newc" rows="2" placeholder="One standalone fact…"></textarea>
+        <select id="newt"></select><button class="p" onclick="addOne()">Add (active)</button></div></details>
+      <div id="list"></div>
+      <div id="pager" class="row" style="margin-top:.8rem;justify-content:space-between"></div>
+    </section>
+  </div>
+
+  <!-- AREAS -->
+  <div id="tab-areas" class="tab-panel">
+    <section>
+      <h2>Areas</h2>
+      <p class="meta" style="margin-top:0">Each memory can belong to an area: a project or part of your life. Areas are created and filled automatically; large areas also maintain a living summary used by agent recall. Click a memory's area chip to change it; your choice is never changed automatically.</p>
+      <div id="areas" class="muted">Loading…</div>
+      <div id="removed" class="meta" style="margin-top:.4rem"></div>
+      <h2 style="margin-top:1rem">Recent automatic labeling</h2><div id="runs" class="muted"></div>
+      <h2 style="margin-top:1rem">Recent automatic merges</h2>
+      <p class="meta" style="margin-top:0">When two memories repeat the same fact (often saved by two different agents), they are replaced by one. The originals stay in history, and Undo brings them back.</p>
+      <div id="merges" class="muted"></div>
+    </section>
+  </div>
+
+  <!-- IMPORT & BACKUP -->
+  <div id="tab-import" class="tab-panel">
+    <section>
+      <h2>Import</h2>
+      <textarea id="paste" rows="6" placeholder="Paste markdown / plain text / JSON array. Split on '---', blank lines, or bullet lines."></textarea>
+      <div class="row" style="margin-top:.4rem"><input id="psrc" placeholder="source (e.g. ChatGPT memories)"><button class="p" onclick="bulk()">Import</button><span id="pres" class="meta"></span></div>
+      <h2 style="margin-top:1rem">Batches</h2><div id="batches" class="muted"></div>
+    </section>
+
+    <section>
+      <h2>Backup &amp; Restore</h2>
+      <p class="meta" style="margin-top:0">A backup holds the whole vault: every memory with its history and ids, areas and summaries, forgotten-text fingerprints, import batches, the guide and its versions, settings, and the activity log. Keep copies outside Cloudflare.</p>
+      <div class="row">
+        <button class="p" onclick="location.href='/api/backup'">Download backup</button>
+        <button onclick="location.href='/api/backup?embeddings=0'">Download without embeddings</button>
+        <label>Restore from file <input id="restorefile" type="file" accept="application/json,.json" onchange="restoreBackup(this)"></label>
+      </div>
+    </section>
+
+    <section>
+      <h2>Forget exclusions <span id="ecount" class="pill">0</span></h2>
+      <p class="meta" style="margin-top:0">Content-free fingerprints of forgotten or expired rejected memories so they aren't re-imported. Remove one if you forgot something by mistake.</p>
+      <div id="exclusions" class="muted">Loading…</div>
+    </section>
+  </div>
+
+  <!-- ACTIVITY -->
+  <div id="tab-activity" class="tab-panel">
+    <section>
+      <details open>
+        <summary><strong>Session logs</strong> <span id="sesscount" class="pill">0</span></summary>
+        <p class="meta">Raw session dumps waiting for or past background digest. Not an approval queue.</p>
+        <div id="sessions" class="muted">Loading…</div>
+      </details>
+      <details style="margin-top:.8rem">
+        <summary><strong>Staging</strong> <span id="stgcount" class="pill">0</span></summary>
+        <p class="meta">Digest candidates not yet promoted to Inbox. Promote when seen ≥ 2 or explicit_user with score ≥ 6 (automatic), or promote manually.</p>
+        <div id="staged" class="muted">Loading…</div>
+      </details>
+    </section>
+    <section>
+      <h2>Activity log
+        <select id="faudit" style="margin-left:auto" onchange="renderAudit()">
+          <option value="">all actions</option>
+          <option value="writes">writes (remember / update / approve / delete / forget)</option>
+          <option value="quality_reject">quality_reject</option>
+          <option value="session">session digest / stage / promote</option>
+          <option value="merge">merges &amp; refusals</option>
+          <option value="area">areas</option>
+          <option value="conflict">conflicts</option>
+          <option value="oauth">oauth</option>
+        </select>
+        <button class="sm" onclick="loadAudit()">Refresh</button>
+      </h2>
+      <div id="audit" class="muted">Loading…</div>
+    </section>
+  </div>
+
+  <!-- SETTINGS & GUIDE -->
+  <div id="tab-settings" class="tab-panel">
+    <section>
+      <h2>Connected apps</h2>
+      <p class="meta" style="margin-top:0">Apps connected with OAuth. Revoke one to cut it off immediately.</p>
+      <div id="apps" class="muted">Loading…</div>
+    </section>
+
+    <section>
+      <h2>Vault Health (Doctor) <span id="docbadge" class="pill">…</span><span style="flex:1"></span><button class="sm" onclick="loadDoctor()">Refresh</button></h2>
+      <p class="meta" style="margin-top:0">Checks background queues, embedding drift, stale area summaries, and Inbox debt.</p>
+      <div id="doctor" class="muted">Loading…</div>
+    </section>
+
+    <section>
+      <h2>History, Staleness &amp; Search Index</h2>
+      <p class="meta" style="margin-top:0">A daily cleanup removes old history. Active and pending memories are never removed. Use 0 to keep forever / disable staleness.</p>
+      <div class="row">
+        <label>Replaced memories <input id="r_superseded_days" type="number" min="0" max="3650" style="width:6em"> days</label>
+        <label>Rejected <input id="r_rejected_days" type="number" min="0" max="3650" style="width:6em"> days</label>
+        <label>Activity log <input id="r_audit_days" type="number" min="0" max="3650" style="width:6em"> days</label>
+        <label>Session dumps <input id="r_session_days" type="number" min="0" max="3650" style="width:6em"> days</label>
+        <label>Staged candidates <input id="r_staged_days" type="number" min="0" max="3650" style="width:6em"> days</label>
+        <label>Project staleness <input id="r_project_stale_days" type="number" min="0" max="3650" style="width:6em"> days</label>
+        <button class="p" onclick="saveRetention()">Save</button><button onclick="cleanupNow()">Clean up now</button>
+      </div>
+      <div id="lastclean" class="meta" style="margin-top:.4rem"></div>
+      <div class="row" style="margin-top:.6rem"><span id="indexstatus" class="meta" style="flex:1"></span><button onclick="rebuildIndex()">Rebuild search index</button></div>
+    </section>
+
+    <section>
+      <h2>Operating Guide <span id="gver" class="pill"></span></h2>
+      <textarea id="guide" rows="18" style="font-family:ui-monospace,monospace;font-size:12.5px"></textarea>
+      <div class="row" style="margin-top:.4rem">
+        <button class="p" onclick="saveGuide()">Save new version</button>
+        <button onclick="compareDefaultGuide()">Compare with latest default</button>
+        <button onclick="loadDefaultGuide()" title="Put the guide that ships with the deployed code into the editor. Nothing is saved until you click Save.">Load latest default</button>
+        <span id="gmeta" class="meta"></span>
+      </div>
+      <div id="gdiff" style="display:none"></div>
+      <details style="margin-top:.8rem"><summary>Version history</summary><div id="ghist" class="muted" style="margin-top:.4rem"></div></details>
+    </section>
+  </div>
+</main>
+<div id="toast" class="toast"></div>
+<script>
+const TYPES = ["fact","preference","avoid","decision","note","project"];
+let projectStaleDays = 60;
+const PAGE_SIZE = 50;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = (s) => s ? new Date(s).toLocaleString() : "";
+const safeHost = (u) => { try { return u ? (new URL(u).host || u) : ""; } catch { return u || ""; } };
+function toast(t) { const e = $("toast"); e.textContent = t; e.style.display = "block"; clearTimeout(toast._t); toast._t = setTimeout(() => e.style.display = "none", 2600); }
+async function call(path, method, body) {
+  const r = await fetch("/api" + path, { method: method || "GET", headers: body ? {"content-type":"application/json"} : {}, body: body ? JSON.stringify(body) : undefined, credentials: "same-origin" });
+  if (r.status === 401 || r.redirected || !(r.headers.get("content-type") || "").includes("json")) { location.reload(); throw new Error("unauthorized"); }
+  const j = await r.json();
+  if (!r.ok) { toast((j && j.error) || ("Error " + r.status)); return { ok: false, ...(j && typeof j === "object" ? j : {}) }; }
+  if (j && j.ok === false) toast(j.error || "Error");
+  return j;
+}
+TYPES.forEach((t) => { $("ftype").add(new Option(t, t)); $("newt").add(new Option(t, t)); });
+$("newt").value = "fact";
+
+let activeTab = "inbox";
+let page = 0;
+let kbIndex = -1;
+function showTab(name) {
+  activeTab = name;
+  document.querySelectorAll("nav.tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + name));
+  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  if (name === "activity") loadAudit();
+  if (name === "import") { loadBatches(); loadExclusions(); }
+  if (name === "settings") { loadApps(); loadDoctor(); loadGuide(); }
+}
+
+function isStale(m) {
+  return projectStaleDays > 0 && !m.evergreen && m.type === "project" && m.status === "active" && m.updated_at && (Date.now() - Date.parse(m.updated_at)) > projectStaleDays * 86400000;
+}
+function isFlagged(m) {
+  return Number(m.harmful_count || 0) > 0 && Number(m.harmful_count || 0) * 4 > Number(m.helpful_count || 0);
+}
+
+function memHtml(m, mode) {
+  const meta = [m.source && ("source: " + esc(m.source)), m.source_date && ("source date: " + esc(m.source_date)),
+    m.provenance && ("provenance: " + esc(m.provenance)),
+    m.seen_count != null && ("seen " + Number(m.seen_count)),
+    "added " + fmt(m.created_at), m.updated_at !== m.created_at && ("updated " + fmt(m.updated_at)),
+    m.confirmed_at && ("confirmed " + fmt(m.confirmed_at)), m.batch_id && ("batch " + esc(m.batch_id)),
+    m.supersedes && ("supersedes " + esc(m.supersedes)),
+    (m.helpful_count > 0 || m.harmful_count > 0) && ("feedback +" + (m.helpful_count || 0) + "/−" + (m.harmful_count || 0)),
+    m.score != null && ("score " + Number(m.score).toFixed(3) + (m.matched && m.matched.length ? " [" + esc(m.matched.join("+")) + "]" : ""))].filter(Boolean).join(" · ");
+  const by = { owner: "set by you", agent: "chosen by an agent", inherited: "from the memory it replaced", source: "from its source repo", model: "labeled in the background" }[m.area_source] || "not labeled yet";
+  const isConflict = m.similar_to && m.status === "active" && m.similar_status === "active";
+  const flagged = isFlagged(m);
+  let actions = "";
+  if (mode === "pending" || m.status === "proposed") {
+    actions += '<button class="p sm" data-action="approve">Approve</button>';
+    if (m.similar_to && m.similar_content != null)
+      actions += '<button class="p sm" title="Approve this and mark the similar memory superseded" data-action="approve-replace">Approve &amp; replace old</button>';
+    actions += '<button class="sm" data-action="reject">Reject</button>';
+  }
+  if (isConflict) {
+    actions += '<button class="p sm" data-action="conflict" data-arg="keep_this">Keep this</button>' +
+      '<button class="sm" data-action="conflict" data-arg="keep_other">Keep old</button>' +
+      '<button class="sm" data-action="conflict" data-arg="dismiss">Not a conflict</button>';
+  }
+  if (mode === "flagged" || flagged) {
+    actions += '<button class="p sm" data-action="clear-flag">Dismiss flag</button>';
+  }
+  if (mode === "stale" || isStale(m)) {
+    actions += '<button class="p sm" data-action="touch">Still current</button>' +
+      '<button class="sm" title="Never flag this project memory as stale" data-action="evergreen" data-arg="1">Evergreen</button>';
+  } else if (m.type === "project" && m.status === "active" && m.evergreen) {
+    actions += '<button class="sm" title="Allow staleness checks again" data-action="evergreen" data-arg="0">Unpin evergreen</button>';
+  }
+  if (m.supersedes || m.similar_to) {
+    actions += '<button class="sm" data-action="history">History</button>';
+  }
+  let whyHtml = "";
+  if (m.why) {
+    const w = m.why;
+    const parts = [
+      '<span class="pill area">' + esc(w.bucket) + '</span>',
+      w.relevance != null ? '<span class="pill">clef ' + Number(w.relevance).toFixed(3) + '</span>' : '',
+      w.similarity != null ? '<span class="pill">sim ' + Number(w.similarity).toFixed(3) + '</span>' : '',
+      w.keyword != null ? '<span class="pill">kw ' + Number(w.keyword).toFixed(2) + '</span>' : '',
+      w.harmful_penalty ? '<span class="pill st-rejected">penalty −' + Number(w.harmful_penalty).toFixed(2) + '</span>' : '',
+      w.mmr ? '<span class="pill">MMR</span>' : '',
+      '<span class="meta">~' + Number(w.est_tokens || 0) + ' tok</span>',
+    ].filter(Boolean).join(" ");
+    whyHtml = '<div class="row" style="margin-top:.25rem">' + parts + '</div>';
+  }
+  return '<div class="mem" data-id="' + esc(m.id) + '">' +
+    '<div class="row"><span class="pill">' + esc(m.type) + '</span><span class="pill st-' + esc(m.status) + '">' + esc(m.status) + '</span>' +
+    (m.evergreen ? '<span class="pill area">evergreen</span>' : '') +
+    (flagged ? '<span class="pill st-rejected">flagged</span>' : '') +
+    (isStale(m) ? '<span class="pill st-stale">stale</span>' : '') +
+    '<span class="pill area' + (m.area ? '' : ' general') + '" title="Area: ' + esc(m.area || "general") + ' (' + by + '). Click to change." data-action="pick-area">' + esc(m.area || "general") + '</span>' +
+    (Array.isArray(m.tags) && m.tags.length ? m.tags.map((t) => '<span class="pill" style="cursor:pointer;opacity:.85" title="Filter by tag #' + esc(t) + '" data-action="filter-tag" data-tag="' + esc(t) + '">#' + esc(t) + '</span>').join('') : '') +
+    '<span class="c" style="flex:1">' + esc(m.content) + '</span></div>' +
+    (flagged && m.flagged_reason ? '<div class="sim"><b>Flagged by agent:</b> ' + esc(m.flagged_reason) + '</div>' : '') +
+    (m.similar_to && m.status === "proposed" ? '<div class="sim">Similar to an existing memory' + (m.similar_content == null ? ' (since removed)' : ': ' + esc(m.similar_content)) + '</div>' : '') +
+    (isConflict ? '<div class="sim"><b>May conflict with:</b> ' + esc(m.similar_content) + '</div>' : '') +
+    whyHtml +
+    '<div class="row" style="margin-top:.3rem"><span class="meta" style="flex:1">' + meta + '</span>' + actions +
+    '<button class="sm" data-action="edit">Edit</button>' +
+    '<button class="d sm" data-action="delete">Delete</button>' +
+    '<button class="d sm" title="Delete and block re-import" data-action="forget">Forget</button></div>' +
+    '<div class="hist-slot"></div></div>';
+}
+
+const cache = {};
+function render(el, rows, mode) {
+  rows.forEach((m) => cache[m.id] = m);
+  $(el).innerHTML = rows.length ? rows.map((m) => memHtml(m, mode)).join("") : '<span class="muted">Nothing here.</span>';
+}
+
+async function loadSettings() {
+  const s = await call("/settings");
+  $("mode").value = s.approval_mode;
+  for (const k of ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"]) $("r_" + k).value = s.retention[k];
+  projectStaleDays = Number(s.project_stale_days ?? 60);
+  $("r_project_stale_days").value = projectStaleDays;
+  if ($("staledays-label")) $("staledays-label").textContent = projectStaleDays > 0 ? String(projectStaleDays) : "off (0)";
+  const c = s.last_cleanup;
+  $("lastclean").textContent = c ? "Last cleanup " + fmt(c.at) + ": removed " + c.superseded + " replaced, " + c.rejected + " rejected, " + c.audit + " log entries" +
+    (c.sessions != null ? ", " + c.sessions + " sessions" : "") + (c.staged != null ? ", " + c.staged + " staged" : "") : "No cleanup has run yet.";
+  $("counts").textContent = Object.entries(s.counts).map(([k, v]) => v + " " + k).join(" · ");
+  const ix = s.index;
+  $("indexstatus").textContent = !ix || !ix.pending ? "Search index is up to date."
+    : "Search index: " + ix.pending + " waiting" + (ix.failing ? ", " + ix.failing + " failing (" + ix.last_error + "), next retry " + fmt(ix.next_retry) : "") + ". Keyword search covers them meanwhile.";
+  const inboxTotal = Number(s.counts.proposed || 0) + Number(s.conflicts || 0) + Number(s.flagged || 0) + Number(s.stale_projects || 0);
+  const b = $("b_inbox");
+  b.textContent = inboxTotal;
+  b.style.display = inboxTotal > 0 ? "inline-block" : "none";
+}
+
+async function loadInbox() {
+  const [p, c, f, s] = await Promise.all([
+    call("/memories?status=proposed&limit=200"),
+    call("/memories?conflicts=1&limit=200"),
+    call("/memories?flagged=1&limit=200"),
+    call("/memories?stale=1&limit=200"),
+  ]);
+  $("pcount").textContent = p.total; render("pending", p.memories, "pending");
+  $("ccount").textContent = c.total; render("conflicts", c.memories, "conflict");
+  $("fcount").textContent = f.total; render("flagged", f.memories, "flagged");
+  $("scount").textContent = s.total; render("stale", s.memories, "stale");
+  kbIndex = -1;
+}
+
+let activeTag = "";
+function filterTag(tag) {
+  activeTag = tag || "";
+  page = 0;
+  $("q").value = "";
+  showTab("memories");
+  loadList();
+}
+
+async function loadList() {
+  const q = $("q").value.trim(), t = $("ftype").value, s = $("fstatus").value, a = $("farea").value, agent = $("agentview").checked;
+  if (q) {
+    activeTag = "";
+    const r = await call("/recall?q=" + encodeURIComponent(q) + "&type=" + t + "&status=" + s + "&area=" + encodeURIComponent(a === "general" ? "" : a) + "&limit=30" + (agent ? "&complete=1&explain=1" : ""));
+    render("list", r.results);
+    $("pager").innerHTML = "";
+    if (agent) {
+      const approxTokens = r.total_est_tokens ?? Math.round(JSON.stringify(r).length / 4);
+      let info = '<div class="row"><span class="pill">mode: ' + esc(r.mode) + '</span>' +
+        (r.judged ? '<span class="pill area">Clef judged</span>' : '<span class="pill st-superseded">scoring fallback</span>') +
+        (r.area ? '<span class="pill area">area: ' + esc(r.area) + '</span>' : '') +
+        (r.complete && r.complete.length ? '<span class="pill">complete: ' + esc(r.complete.join(", ")) + '</span>' : '') +
+        (r.partial && r.partial.length ? '<span class="pill st-proposed">partial: ' + esc(r.partial.join("; ")) + '</span>' : '') +
+        '<span class="meta">~' + approxTokens + ' packed tokens · ' + r.results.length + ' memories</span></div>';
+      if (r.area_summary) {
+        info += '<div class="summary-box"><b>Area summary (' + esc(r.area_summary.area) + ')</b> <span class="meta">updated ' + fmt(r.area_summary.updated_at) + '</span>\n' + esc(r.area_summary.summary) + '</div>';
+      }
+      $("recallmeta").innerHTML = info;
+    } else {
+      $("recallmeta").innerHTML = r.mode !== "hybrid" ? '<span class="meta">Search mode: ' + esc(r.mode) + '</span>' : "";
+    }
+  } else {
+    $("recallmeta").innerHTML = activeTag
+      ? '<div class="row"><span class="pill area">tag: #' + esc(activeTag) + '</span><button class="sm" data-action="filter-tag" data-tag="">Clear tag</button></div>'
+      : "";
+    const offset = page * PAGE_SIZE;
+    const r = await call("/memories?limit=" + PAGE_SIZE + "&offset=" + offset + "&type=" + t + "&status=" + s + "&area=" + encodeURIComponent(a) + (activeTag ? "&tag=" + encodeURIComponent(activeTag) : ""));
+    const shown = s ? r.memories : r.memories.filter((m) => m.status === "active" || m.status === "proposed");
+    render("list", shown);
+    const start = r.total ? offset + 1 : 0, end = Math.min(offset + r.memories.length, r.total);
+    $("pager").innerHTML = r.total > PAGE_SIZE
+      ? '<span class="meta">Showing ' + start + '–' + end + ' of ' + r.total + '</span><div class="row">' +
+        '<button class="sm" ' + (page <= 0 ? 'disabled' : '') + ' onclick="page--;loadList()">Previous</button>' +
+        '<button class="sm" ' + (offset + PAGE_SIZE >= r.total ? 'disabled' : '') + ' onclick="page++;loadList()">Next</button></div>'
+      : '<span class="meta">' + r.total + ' total</span>';
+  }
+}
+
+async function toggleHistory(id, btn) {
+  const slot = btn.closest(".mem").querySelector(".hist-slot");
+  if (slot.innerHTML) { slot.innerHTML = ""; return; }
+  slot.innerHTML = '<div class="hist-box muted">Loading history…</div>';
+  const r = await call("/memories/" + encodeURIComponent(id) + "/history");
+  if (!r.ok) { slot.innerHTML = ""; return; }
+  const items = r.chain.map((m) => '<div><span class="pill st-' + esc(m.status) + '">' + esc(m.status) + '</span> ' +
+    (m.id === id ? '<b>(this)</b> ' : '') + esc(m.content) + ' <span class="meta">· ' + fmt(m.updated_at) + '</span></div>').join("");
+  const sim = r.similar ? '<div style="margin-top:.3rem"><span class="pill st-proposed">linked</span> ' + esc(r.similar.content) + ' <span class="meta">(' + esc(r.similar.status) + ')</span></div>' : "";
+  slot.innerHTML = '<div class="hist-box"><b>Replacement chain</b>' + items + sim + '</div>';
+}
+
+async function loadBatches() {
+  const b = await call("/batches");
+  $("batches").innerHTML = b.length ? b.map((x) => '<div class="row mem"><span style="flex:1">' + esc(x.id) + ' · ' + esc(x.source || "") + ' · ' + x.added + ' added, ' + x.remaining + ' remaining · ' + fmt(x.created_at) + (x.undone_at ? ' · undone' : '') + '</span>' +
+    (x.remaining > 0 ? '<button class="d sm" data-action="undo-batch" data-arg="' + esc(x.id) + '">Undo batch</button>' : '') + '</div>').join("") : "No imports yet.";
+}
+
+async function loadExclusions() {
+  const rows = await call("/exclusions");
+  $("ecount").textContent = rows.length;
+  $("exclusions").innerHTML = rows.length ? rows.map((e) => '<div class="row mem"><span style="flex:1">' + esc(e.description || "exclusion") + ' <span class="meta">· ' + esc(e.id) + ' · ' + fmt(e.created_at) + '</span></span>' +
+    '<button class="d sm" data-action="remove-exclusion" data-arg="' + esc(e.id) + '">Remove</button></div>').join("") : "No exclusions.";
+}
+async function removeExclusion(id) {
+  if (!confirm("Remove this exclusion? Identical text will be allowed to be saved or imported again.")) return;
+  const r = await call("/exclusions/" + encodeURIComponent(id), "DELETE");
+  if (r.ok) { toast("Exclusion removed"); loadExclusions(); }
+}
+
+async function loadSessions() {
+  const r = await call("/sessions?limit=50");
+  const rows = r.sessions || [];
+  $("sesscount").textContent = rows.length;
+  $("sessions").innerHTML = rows.length ? rows.map((s) =>
+    '<div class="row mem"><span style="flex:1"><span class="pill st-' + esc(s.status === "digested" ? "active" : s.status === "failed" ? "rejected" : "proposed") + '">' + esc(s.status) + '</span> ' +
+    esc(s.id) + ' · ' + Number(s.chars || 0) + ' chars · ' + esc(s.source || "") + ' · ' + fmt(s.created_at) +
+    (s.digested_at ? ' · digested ' + fmt(s.digested_at) : "") + '</span></div>').join("") : '<span class="muted">No session logs yet.</span>';
+}
+async function loadStaged() {
+  const r = await call("/staged?limit=50");
+  const rows = r.staged || [];
+  $("stgcount").textContent = rows.length;
+  $("staged").innerHTML = rows.length ? rows.map((s) =>
+    '<div class="row mem"><span style="flex:1"><span class="pill">' + esc(s.type) + '</span> <span class="pill">' + esc(s.provenance) + '</span> ' +
+    'score ' + Number(s.score) + ' · seen ' + Number(s.seen_count) + '<div class="c" style="margin-top:.2rem">' + esc(s.content) + '</div>' +
+    '<span class="meta">' + esc(s.id) + ' · ' + fmt(s.updated_at) + '</span></span>' +
+    '<button class="p sm" data-action="promote-staged" data-arg="' + esc(s.id) + '">Promote</button></div>').join("") : '<span class="muted">Nothing staged.</span>';
+}
+async function promoteStaged(id) {
+  const r = await call("/staged/" + encodeURIComponent(id) + "/promote", "POST");
+  if (r.ok) { toast("Promoted to Inbox"); loadStaged(); loadInbox(); }
+}
+
+let auditRows = [];
+async function loadAudit() {
+  auditRows = await call("/audit?limit=200");
+  renderAudit();
+  loadSessions();
+  loadStaged();
+}
+function renderAudit() {
+  const f = $("faudit").value;
+  const match = (a) => {
+    if (!f) return true;
+    if (f === "writes") return ["remember","update","approve","approve_merge","reject","delete","forget","confirm"].includes(a.action);
+    if (f === "session") return a.action.startsWith("session") || a.action === "log_session";
+    if (f === "merge") return a.action.startsWith("merge");
+    if (f === "area") return a.action.startsWith("area");
+    if (f === "conflict") return a.action.startsWith("conflict");
+    if (f === "oauth") return a.action.startsWith("oauth");
+    return a.action === f;
+  };
+  const rows = auditRows.filter(match);
+  $("audit").innerHTML = rows.length ? '<table class="audit"><thead><tr><th>When</th><th>Action</th><th>Actor</th><th>Memory</th><th>Details</th></tr></thead><tbody>' +
+    rows.map((r) => '<tr><td class="meta">' + fmt(r.timestamp) + '</td><td><span class="pill">' + esc(r.action) + '</span></td><td>' + esc(r.actor || "") + '</td><td class="meta">' + esc(r.memory_id || "") + '</td><td class="meta">' + esc(r.details || "") + '</td></tr>').join("") +
+    '</tbody></table>' : '<span class="muted">No matching activity.</span>';
+}
+
+async function loadApps() {
+  const a = await call("/oauth/grants");
+  $("apps").innerHTML = a.length ? a.map((g) => '<div class="row mem"><span style="flex:1"><b>' + esc(g.client_name) + '</b> <span class="meta">· ' + esc(safeHost(g.redirect_uri)) +
+    ' · connected ' + fmt(g.created_at) + (g.scope && g.scope.length ? ' · ' + esc(g.scope.join(" ")) : '') + ' · ' + esc(g.client_id) + '</span></span>' +
+    '<button class="d sm" data-action="revoke-app" data-arg="' + esc(g.grant_id) + '">Revoke</button></div>').join("") : "No connected apps.";
+}
+async function revokeApp(id) { if (confirm("Revoke this app's access? It will need to sign in again.")) { await call("/oauth/grants/" + encodeURIComponent(id), "DELETE"); toast("Revoked"); loadApps(); } }
+
+async function loadGuide() {
+  const g = await call("/guide");
+  $("guide").value = g.content;
+  $("gver").textContent = "v" + g.version;
+  $("gmeta").textContent = "updated " + fmt(g.updated_at) + " · " + g.history.length + " versions" + (g.newer_default ? " · newer default available" : "");
+  $("ghist").innerHTML = g.history.map((h) => '<div class="row mem"><span style="flex:1"><b>v' + h.version + '</b> · ' + fmt(h.updated_at) + ' · ' + esc(h.actor || "") + ' · ' + h.chars + ' chars</span>' +
+    '<button class="sm" onclick="viewGuideVersion(' + Number(h.version) + ')">Load into editor</button></div>').join("");
+}
+async function viewGuideVersion(v) {
+  const r = await call("/guide/versions/" + v);
+  if (r.ok) { $("guide").value = r.content; toast("Loaded v" + v + " into editor (not saved yet)"); }
+}
+function simpleLineDiff(oldText, newText) {
+  const a = oldText.split("\n"), b = newText.split("\n");
+  const m = a.length, n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let i = m - 1; i >= 0; i--)
+    for (let j = n - 1; j >= 0; j--)
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const out = [];
+  let i = 0, j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) { out.push({ t: "ctx", s: a[i] }); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push({ t: "del", s: a[i] }); i++; }
+    else { out.push({ t: "add", s: b[j] }); j++; }
+  }
+  while (i < m) out.push({ t: "del", s: a[i++] });
+  while (j < n) out.push({ t: "add", s: b[j++] });
+  return out;
+}
+async function compareDefaultGuide() {
+  const box = $("gdiff");
+  if (box.style.display === "block") { box.style.display = "none"; return; }
+  const d = await call("/guide/default");
+  const cur = $("guide").value;
+  if (d.content === cur) { toast("Your guide already matches the latest default"); return; }
+  const ops = simpleLineDiff(cur, d.content);
+  box.innerHTML = '<div class="diff-box"><div class="meta" style="margin-bottom:.4rem">Diff: current editor (−) vs latest default (+)</div>' +
+    ops.map((o) => '<div class="diff-' + o.t + '">' + (o.t === "add" ? "+ " : o.t === "del" ? "− " : "  ") + esc(o.s) + '</div>').join("") + '</div>';
+  box.style.display = "block";
+}
+
+let areaNames = [];
+async function loadAreas() {
+  const r = await call("/areas");
+  areaNames = r.areas.map((a) => a.name);
+  const f = $("farea"), cur = f.value;
+  f.length = 2; areaNames.forEach((n) => f.add(new Option(n, n))); f.value = areaNames.includes(cur) || cur === "general" ? cur : "";
+  $("areas").innerHTML = r.areas.length ? r.areas.map((a) => '<div class="mem" data-area="' + esc(a.name) + '"><div class="row">' +
+    '<b>' + esc(a.name) + '</b><span class="meta">' + a.memories + (a.memories === 1 ? ' memory · ' : ' memories · ') + ({ auto: "created automatically", owner: "created by you" }[a.created_by] || esc(a.created_by)) + '</span><span style="flex:1"></span>' +
+    (a.memories >= 5 ? '<button class="sm" data-action="refresh-summary">Refresh summary</button>' : '') +
+    '<button class="sm" data-action="rename-area">Rename</button>' +
+    (r.areas.length > 1 ? '<button class="sm" data-action="merge-area">Merge into…</button>' : '') +
+    '<button class="d sm" data-action="remove-area">Remove</button></div>' +
+    '<div class="meta">' + esc(a.description || "Description pending.") + (a.aliases.length ? ' · also called: ' + a.aliases.map(esc).join(", ") : '') + '</div>' +
+    (a.summary ? '<div class="summary-box"><div class="meta" style="margin-bottom:.25rem">Living summary · updated ' + fmt(a.summary_updated_at) + (a.summary_dirty ? ' (refresh queued)' : '') + '</div>' + esc(a.summary) + '</div>' : '') +
+    '</div>').join("")
+    : "No areas yet. They appear once a few memories share a project.";
+  $("removed").innerHTML = r.removed.length ? "Removed (won't be created again): " + r.removed.map((n) => esc(n) + ' <button class="sm" data-action="unblock-area" data-arg="' + esc(n) + '">Allow again</button>').join(" ") : "";
+  $("runs").innerHTML = r.runs.length ? r.runs.map((x) => '<div class="row mem"><span style="flex:1">' + esc(runLabel(x.run)) + ' · ' + x.changes + ' change' + (x.changes === 1 ? '' : 's') + ' · ' + fmt(x.finished) + (x.undone ? ' · undone' : '') + '</span>' +
+    (x.undone < x.changes ? '<button class="d sm" data-action="undo-run" data-arg="' + esc(x.run) + '">Undo</button>' : '') + '</div>').join("") : "Nothing yet.";
+}
+async function refreshSummary(name) {
+  toast("Refreshing summary for " + name + "…");
+  const r = await call("/areas/" + encodeURIComponent(name) + "/summarize", "POST");
+  if (r.ok) { toast(r.summary ? "Summary updated" : "Not enough memories for a summary"); loadAreas(); }
+}
+function runLabel(run) {
+  if (run === "backfill") return "First labeling of existing memories";
+  if (run === "restore") return "Labeling after a restore";
+  if (run.startsWith("background-")) return "Background labeling";
+  if (run === "relabel-named") return "Relabeling memories that only named an area";
+  if (run.startsWith("remove-")) return "Relabeling after removing " + run.slice(7);
+  if (run.startsWith("unblock-")) return "Relabeling after allowing " + run.slice(8) + " again";
+  if (run.startsWith("batch_")) return "Import " + run;
+  return "After a new or edited memory";
+}
+function pickArea(id, card) {
+  const m = cache[id], chip = (card || document.querySelector('#tab-' + activeTab + ' [data-id="' + CSS.escape(id) + '"]'))?.querySelector(".area");
+  if (!m || !chip) return;
+  const sel = document.createElement("select");
+  ["general", ...areaNames].forEach((n) => sel.add(new Option(n, n))); sel.add(new Option("new area…", "\u0000new"));
+  sel.value = m.area || "general";
+  chip.replaceWith(sel); sel.focus();
+  sel.onchange = async () => {
+    let area = sel.value;
+    if (area === "\u0000new") {
+      const input = document.createElement("input"); input.placeholder = "area name"; input.style.width = "10em";
+      sel.replaceWith(input); input.focus();
+      input.onkeydown = (e) => { if (e.key === "Enter") save(input.value.trim()); if (e.key === "Escape") refresh(); };
+      return;
+    }
+    save(area);
+  };
+  sel.onblur = () => setTimeout(() => { if (document.body.contains(sel)) refresh(); }, 200);
+  async function save(area) { if (!area) return refresh(); const r = await call("/memories/" + encodeURIComponent(id) + "/area", "POST", { area }); if (r.ok) toast("Area: " + (r.area || "general")); refresh(); }
+}
+function renameArea(name, card) {
+  const row = (card || document.querySelector('[data-area="' + CSS.escape(name) + '"]'))?.querySelector("b");
+  if (!row) return;
+  const input = document.createElement("input"); input.value = name; input.style.width = "12em";
+  row.replaceWith(input); input.focus(); input.select();
+  input.onkeydown = async (e) => {
+    if (e.key === "Escape") return loadAreas();
+    if (e.key !== "Enter" || input.value.trim() === name) return;
+    const r = await call("/areas/" + encodeURIComponent(name) + "/merge", "POST", { into: input.value.trim() });
+    if (r.ok) toast(r.renamed ? "Renamed to " + r.into : "Merged into " + r.into); refresh();
+  };
+}
+function mergeArea(name, card) {
+  const row = (card || document.querySelector('[data-area="' + CSS.escape(name) + '"]'))?.querySelector(".row");
+  if (!row) return;
+  const sel = document.createElement("select"), go = document.createElement("button");
+  areaNames.filter((n) => n !== name).forEach((n) => sel.add(new Option(n, n)));
+  go.textContent = "Merge"; go.className = "p sm";
+  go.onclick = async () => { if (!confirm("Move all " + name + " memories into " + sel.value + "? " + name + " becomes another name for it.")) return; const r = await call("/areas/" + encodeURIComponent(name) + "/merge", "POST", { into: sel.value }); if (r.ok) toast("Merged " + r.memories + " memories into " + r.into); refresh(); };
+  row.append(sel, go);
+}
+async function removeArea(name) {
+  if (!confirm("Remove the area " + name + "? Its memories become general and are labeled again, and " + name + " won't be created again.")) return;
+  const r = await call("/areas/" + encodeURIComponent(name), "DELETE"); if (r.ok) toast("Removed; " + r.memories + " memories relabeled"); refresh();
+}
+async function unblockArea(name) { await call("/areas/" + encodeURIComponent(name) + "/unblock", "POST"); loadAreas(); }
+async function undoRun(run) {
+  if (!confirm("Put the memories this run labeled back the way they were? Those labels then count as yours.")) return;
+  const r = await call("/areas/undo-run", "POST", { run }); if (r.ok) toast("Restored " + r.restored + " memories"); refresh();
+}
+async function loadMerges() {
+  const r = await call("/merges");
+  $("merges").innerHTML = r.length ? r.map((x) => '<div class="mem"><div class="row"><span style="flex:1">' + (x.kept ? 'Kept the fuller one' : 'Merged') + ' · ' + fmt(x.at) + (x.undone ? ' · undone' : '') + '</span>' +
+    (x.undone ? '' : '<button class="d sm" data-action="undo-merge" data-arg="' + Number(x.id) + '">Undo</button>') + '</div>' +
+    x.from.map((f) => '<div class="meta">− ' + esc(f.content ?? "(removed)") + '</div>').join("") +
+    '<div class="meta">+ ' + esc(x.into.content ?? "(removed)") + '</div></div>').join("") : "Nothing yet.";
+}
+async function undoMerge(id) {
+  if (!confirm("Bring back the original memories and remove the merged one?")) return;
+  const r = await call("/merges/undo", "POST", { id }); if (r.ok) toast("Restored " + r.restored + " memories"); refresh();
+}
+
+async function resolveConflict(id, action) {
+  const r = await call("/memories/" + encodeURIComponent(id) + "/conflict", "POST", { action });
+  if (r.ok) { toast(action === "dismiss" ? "Conflict dismissed" : "Conflict resolved"); refresh(); }
+}
+async function touchMem(id) {
+  const r = await call("/memories/" + encodeURIComponent(id) + "/touch", "POST");
+  if (r.ok) { toast("Marked still current"); refresh(); }
+}
+async function setEvergreen(id, evergreen) {
+  const r = await call("/memories/" + encodeURIComponent(id) + "/evergreen", "POST", { evergreen });
+  if (r.ok) { toast(evergreen ? "Marked evergreen (won't expire)" : "Evergreen removed"); refresh(); }
+}
+async function clearFlag(id) {
+  const r = await call("/memories/" + encodeURIComponent(id) + "/outcome", "POST", { signal: "clear" });
+  if (r.ok) { toast("Flag dismissed"); refresh(); }
+}
+async function loadDoctor() {
+  const d = await call("/doctor");
+  const badge = $("docbadge");
+  badge.textContent = d.ok ? "healthy" : "needs attention";
+  badge.className = "pill " + (d.ok ? "st-active" : "st-proposed");
+  const rows = [
+    "Index queue: " + d.index.pending + " pending, " + d.index.failing + " failing",
+    "Area jobs: " + d.area_jobs.pending + " pending, " + d.area_jobs.failing + " failing (" + d.area_jobs.stuck + " stuck)",
+    "Merge jobs: " + d.merge_jobs.pending + " pending, " + d.merge_jobs.failing + " failing (" + d.merge_jobs.stuck + " stuck)",
+    ...(d.tag_jobs ? ["Tag jobs: " + d.tag_jobs.pending + " pending, " + d.tag_jobs.failing + " failing (" + d.tag_jobs.stuck + " stuck)"] : []),
+    ...(d.session_digest_jobs ? ["Session digest jobs: " + d.session_digest_jobs.pending + " pending, " + d.session_digest_jobs.failing + " failing (" + d.session_digest_jobs.stuck + " stuck)"] : []),
+    ...(d.sessions_pending != null ? ["Sessions pending digest: " + d.sessions_pending] : []),
+    ...(d.staged != null ? ["Staged candidates: " + d.staged] : []),
+    "Embedding drift: " + d.embedding_drift + " memories missing/stale embeddings",
+    "Area summaries: " + d.dirty_summaries + " needing refresh",
+    "Inbox debt: " + d.content_debt.proposed + " proposed, " + d.content_debt.conflicts + " conflicts, " + d.content_debt.flagged + " flagged, " + d.content_debt.stale_projects + " stale",
+  ];
+  const anyFailing = d.index.failing > 0 || d.area_jobs.failing > 0 || d.merge_jobs.failing > 0 || (d.tag_jobs && d.tag_jobs.failing > 0)
+    || (d.session_digest_jobs && d.session_digest_jobs.failing > 0);
+  $("doctor").innerHTML = '<div class="meta" style="line-height:1.7">' + rows.map(esc).join("<br>") + '</div>' +
+    '<div class="row" style="margin-top:.5rem">' +
+    (anyFailing ? '<button class="p sm" onclick="repairDoctor(\'retry_jobs\')">Retry failed jobs</button>' : '') +
+    (d.embedding_drift > 0 ? '<button class="p sm" onclick="repairDoctor(\'reembed_missing\')">Re-embed missing (' + d.embedding_drift + ')</button>' : '') +
+    (d.dirty_summaries > 0 ? '<button class="sm" onclick="repairDoctor(\'refresh_summaries\')">Refresh summaries (' + d.dirty_summaries + ')</button>' : '') +
+    '</div>';
+}
+async function repairDoctor(action) {
+  const r = await call("/doctor/repair", "POST", { action });
+  if (r.ok) { toast("Repair queued (" + action + ")"); loadDoctor(); loadSettings(); }
+}
+
+async function refresh() { await Promise.all([loadSettings(), loadInbox(), loadAreas(), loadMerges(), loadList(), loadBatches()]); }
+
+async function act(id, a, replace) { const r = await call("/memories/" + encodeURIComponent(id) + "/" + a + (replace ? "?supersede_similar=1" : ""), "POST"); if (r.ok) toast(replace ? "Approved; old memory superseded" : a + "d"); refresh(); }
+async function del(id) { if (confirm("Delete this memory?")) { await call("/memories/" + encodeURIComponent(id), "DELETE"); refresh(); } }
+async function forget(id) { if (confirm("Forget permanently and block re-import?")) { await call("/memories/" + encodeURIComponent(id) + "/forget", "POST"); refresh(); } }
+async function undo(id) { if (confirm("Remove every memory from this batch?")) { const r = await call("/batches/" + encodeURIComponent(id) + "/undo", "POST"); if (r.ok) toast("Removed " + r.removed + (r.restored ? ", restored " + r.restored + " it had replaced" : "")); refresh(); } }
+function edit(id, card) {
+  const m = cache[id], el = (card || document.querySelector('#tab-' + activeTab + ' [data-id="' + CSS.escape(id) + '"]'))?.querySelector(".c");
+  if (!m || !el) return;
+  el.innerHTML = '<textarea rows="3"></textarea><div class="row"><select></select><button class="p sm">Save</button><button class="sm">Cancel</button></div>';
+  const ta = el.querySelector("textarea"), sel = el.querySelector("select"), [save, cancel] = el.querySelectorAll("button");
+  ta.value = m.content; TYPES.forEach((t) => sel.add(new Option(t, t))); sel.value = m.type;
+  cancel.onclick = refresh;
+  save.onclick = async () => { const r = await call("/memories/" + encodeURIComponent(id), "PATCH", { content: ta.value, type: sel.value }); if (r.ok) { toast(r.warning || "Saved & re-embedded"); refresh(); } };
+}
+async function addOne() { const r = await call("/memories", "POST", { content: $("newc").value, type: $("newt").value, status: "active", source: "ui" }); if (r.ok) { $("newc").value = ""; toast(r.duplicate ? "Already exists" : "Added"); refresh(); } }
+async function bulk() {
+  const r = await call("/bulk", "POST", { text: $("paste").value, source: $("psrc").value || "ui paste" });
+  if (r.ok) { $("pres").textContent = r.active + " added, " + (r.possible_conflicts ? r.possible_conflicts + " flagged as possible conflicts, " : r.needs_review + " sent to review (similar to existing), ") + r.near_duplicates + " near-duplicates skipped, " + r.duplicates + " exact duplicates, " + r.excluded + " excluded, " + r.secrets_skipped + " secret-like skipped" + (r.dedupe_warning || r.warning ? " (" + (r.dedupe_warning || r.warning) + ")" : ""); $("paste").value = ""; refresh(); }
+}
+async function loadDefaultGuide() {
+  const d = await call("/guide/default");
+  if (d.content === $("guide").value) { toast("Your guide already matches the latest default"); return; }
+  if (!confirm("Replace the editor contents with the latest default guide? Your saved guide isn't changed until you click Save new version.")) return;
+  $("guide").value = d.content; $("gdiff").style.display = "none"; toast("Loaded latest default; review it, then Save new version");
+}
+async function saveGuide() { const r = await call("/guide", "PUT", { content: $("guide").value }); if (r.ok) { toast("Guide v" + r.version); $("gdiff").style.display = "none"; loadGuide(); } }
+async function saveRetention() {
+  const retention = {}; for (const k of ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"]) retention[k] = $("r_" + k).value;
+  const r = await call("/settings", "PUT", { retention, project_stale_days: $("r_project_stale_days").value });
+  if (r.ok) { toast("Settings saved"); loadSettings(); loadInbox(); }
+}
+async function cleanupNow() {
+  if (!confirm("Remove history older than these periods now?")) return;
+  const r = await call("/cleanup", "POST"); if (r.ok) { toast("Removed " + r.superseded + " replaced, " + r.rejected + " rejected, " + r.audit + " log entries"); refresh(); }
+}
+async function restoreBackup(input) {
+  const f = input.files[0]; input.value = ""; if (!f) return;
+  let data; try { data = JSON.parse(await f.text()); } catch { toast("That file isn't JSON."); return; }
+  if (!confirm("Restore " + (data.memories ? data.memories.length : "?") + " memories from the backup made " + (data.exported_at ? fmt(data.exported_at) : "(unknown date)") + "?")) return;
+  let r = await call("/restore", "POST", data);
+  if (r.not_empty) {
+    if (!confirm("This REPLACES everything in this vault with the backup: memories, history, guide and settings. Download a backup of the current vault first if you might need it. Replace now?")) return;
+    r = await call("/restore?replace=1", "POST", data);
+  }
+  if (r.ok) { toast("Restored " + r.restored.memories + " memories" + (r.reembed ? "; re-embedding " + r.reembed : "") + ". Search index rebuilding."); refresh(); }
+}
+async function rebuildIndex() {
+  if (!confirm("Re-send every memory to the search index? It runs in the background.")) return;
+  const r = await call("/reindex", "POST"); if (r.ok) { toast("Queued " + r.queued + " memories"); refresh(); }
+}
+function exp(f) { location.href = "/api/export?format=" + f; }
+
+// Keyboard triage on Inbox (j/k move, a approve, r reject, e edit)
+document.addEventListener("keydown", (e) => {
+  if (activeTab !== "inbox" || ["INPUT","TEXTAREA","SELECT"].includes(document.activeElement?.tagName)) return;
+  const items = [...document.querySelectorAll("#tab-inbox .mem")];
+  if (!items.length) return;
+  if (e.key === "j" || e.key === "k") {
+    e.preventDefault();
+    kbIndex = e.key === "j" ? Math.min(kbIndex + 1, items.length - 1) : Math.max(kbIndex - 1, 0);
+    items.forEach((el, i) => el.classList.toggle("kb-focus", i === kbIndex));
+    items[kbIndex].scrollIntoView({ block: "nearest" });
+  } else if (kbIndex >= 0 && items[kbIndex]) {
+    const id = items[kbIndex].dataset.id, m = cache[id];
+    if (!m) return;
+    if (e.key === "a" && m.status === "proposed") { e.preventDefault(); act(id, "approve"); }
+    else if (e.key === "r" && m.status === "proposed") { e.preventDefault(); act(id, "reject"); }
+    else if (e.key === "e") { e.preventDefault(); edit(id, items[kbIndex]); }
+  }
+});
+
+// Delegated click handler for dynamically rendered cards and rows (avoids inline JS string escaping)
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-action]");
+  if (!el) return;
+  const action = el.dataset.action, arg = el.dataset.arg;
+  const memCard = el.closest(".mem[data-id]"), id = memCard?.dataset.id;
+  const areaCard = el.closest(".mem[data-area]"), area = areaCard?.dataset.area;
+  switch (action) {
+    case "approve": if (id) act(id, "approve"); break;
+    case "approve-replace": if (id) act(id, "approve", 1); break;
+    case "reject": if (id) act(id, "reject"); break;
+    case "conflict": if (id && arg) resolveConflict(id, arg); break;
+    case "clear-flag": if (id) clearFlag(id); break;
+    case "touch": if (id) touchMem(id); break;
+    case "evergreen": if (id) setEvergreen(id, arg === "1"); break;
+    case "history": if (id) toggleHistory(id, el); break;
+    case "pick-area": if (id) pickArea(id, memCard); break;
+    case "filter-tag": filterTag(el.dataset.tag || ""); break;
+    case "edit": if (id) edit(id, memCard); break;
+    case "delete": if (id) del(id); break;
+    case "forget": if (id) forget(id); break;
+    case "undo-batch": if (arg) undo(arg); break;
+    case "remove-exclusion": if (arg) removeExclusion(arg); break;
+    case "promote-staged": if (arg) promoteStaged(arg); break;
+    case "revoke-app": if (arg) revokeApp(arg); break;
+    case "refresh-summary": if (area) refreshSummary(area); break;
+    case "rename-area": if (area) renameArea(area, areaCard); break;
+    case "merge-area": if (area) mergeArea(area, areaCard); break;
+    case "remove-area": if (area) removeArea(area); break;
+    case "unblock-area": if (arg) unblockArea(arg); break;
+    case "undo-run": if (arg) undoRun(arg); break;
+    case "undo-merge": if (arg) undoMerge(Number(arg)); break;
+  }
+});
+
+$("mode").onchange = async (e) => { await call("/settings", "PUT", { approval_mode: e.target.value }); toast("Approval mode: " + e.target.value); };
+$("q").onkeydown = (e) => { if (e.key === "Enter") { page = 0; loadList(); } };
+$("ftype").onchange = $("fstatus").onchange = $("farea").onchange = $("agentview").onchange = () => { page = 0; loadList(); };
+
+const initTab = location.hash.slice(1);
+if (["inbox","memories","areas","import","activity","settings"].includes(initTab)) showTab(initTab);
+refresh();
+if (activeTab !== "settings") { loadGuide(); loadApps(); }
+</script>
+</body>
+</html>
