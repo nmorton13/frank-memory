@@ -1,7 +1,7 @@
 // Session capture, background digest, surprisal fast-track, staging, and promotion.
 import type { Env } from "../env";
 import {
-  AI_TIMEOUT_MS, AREA_MODEL, chatText, CLEF_MIN_CONFLICT, contentHash, cosine,
+  AI_TIMEOUT_MS, AREA_MODEL, bestMatch, chatText, CLEF_MIN_CONFLICT, contentHash, cosine,
   looksLikeSecret, MAX_CONTENT_LEN, MAX_SESSION_LEN, metadataProblem,
   parseDigestCandidates, SESSION_CONFLICT_SIM, SESSION_DROP_SIM, SESSION_STAGE_SIM,
   sessionDigestPrompt, unitVector, withTimeout,
@@ -68,7 +68,7 @@ export function listSessions(sql: SqlStorage, limit = 50) {
   return sql.exec(
     `SELECT id, source, content_hash, status, created_at, digested_at, length(content) AS chars
      FROM sessions ORDER BY created_at DESC LIMIT ?`,
-    Math.min(limit, 200),
+    Math.max(1, Math.min(limit, 200)),
   ).toArray();
 }
 
@@ -76,7 +76,7 @@ export function listStaged(sql: SqlStorage, limit = 50) {
   return sql.exec(
     `SELECT id, content, type, provenance, score, seen_count, session_id, content_hash, created_at, updated_at
      FROM staged_candidates ORDER BY updated_at DESC LIMIT ?`,
-    Math.min(limit, 200),
+    Math.max(1, Math.min(limit, 200)),
   ).toArray();
 }
 
@@ -95,15 +95,6 @@ function loadActiveEmbeddings(sql: SqlStorage): ActiveHit[] {
     });
   }
   return out;
-}
-
-function bestActive(unit: Float32Array, pool: ActiveHit[]): { id: string; content: string; sim: number } | null {
-  let best: { id: string; content: string; sim: number } | null = null;
-  for (const p of pool) {
-    const sim = cosine(unit, p.vec);
-    if (!best || sim > best.sim) best = { id: p.id, content: p.content, sim };
-  }
-  return best;
 }
 
 /** Match an existing staged row by exact content_hash, else by cosine ≥ SESSION_STAGE_SIM on stored embedding. */
@@ -180,31 +171,22 @@ async function digestOne(deps: SessionDeps, sessionId: string, jobHash: string |
     let unit: Float32Array | null = null;
     if (vecs?.[i]) unit = unitVector(vecs[i]);
 
-    const best = unit && pool.length ? bestActive(unit, pool) : null;
-    if (best && best.sim >= SESSION_DROP_SIM) {
-      const conflict = await judgeConflicts(deps.env, [{ a: c.content, b: best.content }]);
-      const contradicts = conflict != null && conflict[0] >= CLEF_MIN_CONFLICT;
-      if (!contradicts) {
-        dropped++;
-        continue;
-      }
-      // High similarity + contradiction: treat like conflict band below.
-      const r = await deps.insertProposed({
-        content: c.content, type: c.type, source: `session:${sessionId}`,
-        similar_to: best.id, provenance: c.provenance, seen_count: 1, actor: "system:session_digest",
-      });
-      if (r.ok && r.id) { fastTracked++; deps.audit("session_fast_track", r.id, "system", { session_id: sessionId, similar_to: best.id, sim: Number(best.sim.toFixed(4)) }); }
-      continue;
-    }
-
-    if (best && best.sim >= SESSION_CONFLICT_SIM) {
-      const conflict = await judgeConflicts(deps.env, [{ a: c.content, b: best.content }]);
+    const match = unit && pool.length ? bestMatch(unit, pool) : null;
+    if (match && match.sim >= SESSION_CONFLICT_SIM) {
+      const conflict = await judgeConflicts(deps.env, [{ a: c.content, b: match.item.content }]);
       if (conflict != null && conflict[0] >= CLEF_MIN_CONFLICT) {
         const r = await deps.insertProposed({
           content: c.content, type: c.type, source: `session:${sessionId}`,
-          similar_to: best.id, provenance: c.provenance, seen_count: 1, actor: "system:session_digest",
+          similar_to: match.item.id, provenance: c.provenance, seen_count: 1, actor: "system:session_digest",
         });
-        if (r.ok && r.id) { fastTracked++; deps.audit("session_fast_track", r.id, "system", { session_id: sessionId, similar_to: best.id, sim: Number(best.sim.toFixed(4)) }); }
+        if (r.ok && r.id) {
+          fastTracked++;
+          deps.audit("session_fast_track", r.id, "system", { session_id: sessionId, similar_to: match.item.id, sim: Number(match.sim.toFixed(4)) });
+        }
+        continue;
+      }
+      if (match.sim >= SESSION_DROP_SIM) {
+        dropped++;
         continue;
       }
     }

@@ -251,13 +251,16 @@ let projectStaleDays = 60;
 const PAGE_SIZE = 50;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const escJs = (s) => encodeURIComponent(String(s == null ? "" : s)).replace(/'/g, "%27");
 const fmt = (s) => s ? new Date(s).toLocaleString() : "";
+const safeHost = (u) => { try { return u ? (new URL(u).host || u) : ""; } catch { return u || ""; } };
 function toast(t) { const e = $("toast"); e.textContent = t; e.style.display = "block"; clearTimeout(toast._t); toast._t = setTimeout(() => e.style.display = "none", 2600); }
 async function call(path, method, body) {
   const r = await fetch("/api" + path, { method: method || "GET", headers: body ? {"content-type":"application/json"} : {}, body: body ? JSON.stringify(body) : undefined, credentials: "same-origin" });
   if (r.status === 401 || r.redirected || !(r.headers.get("content-type") || "").includes("json")) { location.reload(); throw new Error("unauthorized"); }
-  const j = await r.json(); if (j && j.ok === false) toast(j.error || "Error"); return j;
+  const j = await r.json();
+  if (!r.ok) { toast((j && j.error) || ("Error " + r.status)); return { ok: false, ...(j && typeof j === "object" ? j : {}) }; }
+  if (j && j.ok === false) toast(j.error || "Error");
+  return j;
 }
 TYPES.forEach((t) => { $("ftype").add(new Option(t, t)); $("newt").add(new Option(t, t)); });
 $("newt").value = "fact";
@@ -290,34 +293,33 @@ function memHtml(m, mode) {
     m.confirmed_at && ("confirmed " + fmt(m.confirmed_at)), m.batch_id && ("batch " + esc(m.batch_id)),
     m.supersedes && ("supersedes " + esc(m.supersedes)),
     (m.helpful_count > 0 || m.harmful_count > 0) && ("feedback +" + (m.helpful_count || 0) + "/−" + (m.harmful_count || 0)),
-    m.score != null && ("score " + Number(m.score).toFixed(3) + (m.matched && m.matched.length ? " [" + m.matched.join("+") + "]" : ""))].filter(Boolean).join(" · ");
+    m.score != null && ("score " + Number(m.score).toFixed(3) + (m.matched && m.matched.length ? " [" + esc(m.matched.join("+")) + "]" : ""))].filter(Boolean).join(" · ");
   const by = { owner: "set by you", agent: "chosen by an agent", inherited: "from the memory it replaced", source: "from its source repo", model: "labeled in the background" }[m.area_source] || "not labeled yet";
   const isConflict = m.similar_to && m.status === "active" && m.similar_status === "active";
   const flagged = isFlagged(m);
-  const idEnc = escJs(m.id);
   let actions = "";
   if (mode === "pending" || m.status === "proposed") {
-    actions += '<button class="p sm" onclick="act(decodeURIComponent(\'' + idEnc + '\'),\'approve\')">Approve</button>';
+    actions += '<button class="p sm" data-action="approve">Approve</button>';
     if (m.similar_to && m.similar_content != null)
-      actions += '<button class="p sm" title="Approve this and mark the similar memory superseded" onclick="act(decodeURIComponent(\'' + idEnc + '\'),\'approve\',1)">Approve &amp; replace old</button>';
-    actions += '<button class="sm" onclick="act(decodeURIComponent(\'' + idEnc + '\'),\'reject\')">Reject</button>';
+      actions += '<button class="p sm" title="Approve this and mark the similar memory superseded" data-action="approve-replace">Approve &amp; replace old</button>';
+    actions += '<button class="sm" data-action="reject">Reject</button>';
   }
   if (isConflict) {
-    actions += '<button class="p sm" onclick="resolveConflict(decodeURIComponent(\'' + idEnc + '\'),\'keep_this\')">Keep this</button>' +
-      '<button class="sm" onclick="resolveConflict(decodeURIComponent(\'' + idEnc + '\'),\'keep_other\')">Keep old</button>' +
-      '<button class="sm" onclick="resolveConflict(decodeURIComponent(\'' + idEnc + '\'),\'dismiss\')">Not a conflict</button>';
+    actions += '<button class="p sm" data-action="conflict" data-arg="keep_this">Keep this</button>' +
+      '<button class="sm" data-action="conflict" data-arg="keep_other">Keep old</button>' +
+      '<button class="sm" data-action="conflict" data-arg="dismiss">Not a conflict</button>';
   }
   if (mode === "flagged" || flagged) {
-    actions += '<button class="p sm" onclick="clearFlag(decodeURIComponent(\'' + idEnc + '\'))">Dismiss flag</button>';
+    actions += '<button class="p sm" data-action="clear-flag">Dismiss flag</button>';
   }
   if (mode === "stale" || isStale(m)) {
-    actions += '<button class="p sm" onclick="touchMem(decodeURIComponent(\'' + idEnc + '\'))">Still current</button>' +
-      '<button class="sm" title="Never flag this project memory as stale" onclick="setEvergreen(decodeURIComponent(\'' + idEnc + '\'),true)">Evergreen</button>';
+    actions += '<button class="p sm" data-action="touch">Still current</button>' +
+      '<button class="sm" title="Never flag this project memory as stale" data-action="evergreen" data-arg="1">Evergreen</button>';
   } else if (m.type === "project" && m.status === "active" && m.evergreen) {
-    actions += '<button class="sm" title="Allow staleness checks again" onclick="setEvergreen(decodeURIComponent(\'' + idEnc + '\'),false)">Unpin evergreen</button>';
+    actions += '<button class="sm" title="Allow staleness checks again" data-action="evergreen" data-arg="0">Unpin evergreen</button>';
   }
   if (m.supersedes || m.similar_to) {
-    actions += '<button class="sm" onclick="toggleHistory(decodeURIComponent(\'' + idEnc + '\'), this)">History</button>';
+    actions += '<button class="sm" data-action="history">History</button>';
   }
   let whyHtml = "";
   if (m.why) {
@@ -338,17 +340,17 @@ function memHtml(m, mode) {
     (m.evergreen ? '<span class="pill area">evergreen</span>' : '') +
     (flagged ? '<span class="pill st-rejected">flagged</span>' : '') +
     (isStale(m) ? '<span class="pill st-stale">stale</span>' : '') +
-    '<span class="pill area' + (m.area ? '' : ' general') + '" title="Area: ' + esc(m.area || "general") + ' (' + by + '). Click to change." onclick="pickArea(decodeURIComponent(\'' + idEnc + '\'))">' + esc(m.area || "general") + '</span>' +
-    (Array.isArray(m.tags) && m.tags.length ? m.tags.map((t) => '<span class="pill" style="cursor:pointer;opacity:.85" title="Filter by tag #' + esc(t) + '" onclick="filterTag(\'' + encodeURIComponent(t) + '\')">#' + esc(t) + '</span>').join('') : '') +
+    '<span class="pill area' + (m.area ? '' : ' general') + '" title="Area: ' + esc(m.area || "general") + ' (' + by + '). Click to change." data-action="pick-area">' + esc(m.area || "general") + '</span>' +
+    (Array.isArray(m.tags) && m.tags.length ? m.tags.map((t) => '<span class="pill" style="cursor:pointer;opacity:.85" title="Filter by tag #' + esc(t) + '" data-action="filter-tag" data-tag="' + esc(t) + '">#' + esc(t) + '</span>').join('') : '') +
     '<span class="c" style="flex:1">' + esc(m.content) + '</span></div>' +
     (flagged && m.flagged_reason ? '<div class="sim"><b>Flagged by agent:</b> ' + esc(m.flagged_reason) + '</div>' : '') +
     (m.similar_to && m.status === "proposed" ? '<div class="sim">Similar to an existing memory' + (m.similar_content == null ? ' (since removed)' : ': ' + esc(m.similar_content)) + '</div>' : '') +
     (isConflict ? '<div class="sim"><b>May conflict with:</b> ' + esc(m.similar_content) + '</div>' : '') +
     whyHtml +
     '<div class="row" style="margin-top:.3rem"><span class="meta" style="flex:1">' + meta + '</span>' + actions +
-    '<button class="sm" onclick="edit(decodeURIComponent(\'' + idEnc + '\'))">Edit</button>' +
-    '<button class="d sm" onclick="del(decodeURIComponent(\'' + idEnc + '\'))">Delete</button>' +
-    '<button class="d sm" title="Delete and block re-import" onclick="forget(decodeURIComponent(\'' + idEnc + '\'))">Forget</button></div>' +
+    '<button class="sm" data-action="edit">Edit</button>' +
+    '<button class="d sm" data-action="delete">Delete</button>' +
+    '<button class="d sm" title="Delete and block re-import" data-action="forget">Forget</button></div>' +
     '<div class="hist-slot"></div></div>';
 }
 
@@ -393,11 +395,11 @@ async function loadInbox() {
 }
 
 let activeTag = "";
-function filterTag(tagEnc) {
-  activeTag = decodeURIComponent(tagEnc || "");
+function filterTag(tag) {
+  activeTag = tag || "";
   page = 0;
   $("q").value = "";
-  if (typeof showTab === "function") showTab("memories");
+  showTab("memories");
   loadList();
 }
 
@@ -425,7 +427,7 @@ async function loadList() {
     }
   } else {
     $("recallmeta").innerHTML = activeTag
-      ? '<div class="row"><span class="pill area">tag: #' + esc(activeTag) + '</span><button class="sm" onclick="filterTag(\'\')">Clear tag</button></div>'
+      ? '<div class="row"><span class="pill area">tag: #' + esc(activeTag) + '</span><button class="sm" data-action="filter-tag" data-tag="">Clear tag</button></div>'
       : "";
     const offset = page * PAGE_SIZE;
     const r = await call("/memories?limit=" + PAGE_SIZE + "&offset=" + offset + "&type=" + t + "&status=" + s + "&area=" + encodeURIComponent(a) + (activeTag ? "&tag=" + encodeURIComponent(activeTag) : ""));
@@ -455,14 +457,14 @@ async function toggleHistory(id, btn) {
 async function loadBatches() {
   const b = await call("/batches");
   $("batches").innerHTML = b.length ? b.map((x) => '<div class="row mem"><span style="flex:1">' + esc(x.id) + ' · ' + esc(x.source || "") + ' · ' + x.added + ' added, ' + x.remaining + ' remaining · ' + fmt(x.created_at) + (x.undone_at ? ' · undone' : '') + '</span>' +
-    (x.remaining > 0 ? '<button class="d sm" onclick="undo(\'' + x.id + '\')">Undo batch</button>' : '') + '</div>').join("") : "No imports yet.";
+    (x.remaining > 0 ? '<button class="d sm" data-action="undo-batch" data-arg="' + esc(x.id) + '">Undo batch</button>' : '') + '</div>').join("") : "No imports yet.";
 }
 
 async function loadExclusions() {
   const rows = await call("/exclusions");
   $("ecount").textContent = rows.length;
   $("exclusions").innerHTML = rows.length ? rows.map((e) => '<div class="row mem"><span style="flex:1">' + esc(e.description || "exclusion") + ' <span class="meta">· ' + esc(e.id) + ' · ' + fmt(e.created_at) + '</span></span>' +
-    '<button class="d sm" onclick="removeExclusion(decodeURIComponent(\'' + escJs(e.id) + '\'))">Remove</button></div>').join("") : "No exclusions.";
+    '<button class="d sm" data-action="remove-exclusion" data-arg="' + esc(e.id) + '">Remove</button></div>').join("") : "No exclusions.";
 }
 async function removeExclusion(id) {
   if (!confirm("Remove this exclusion? Identical text will be allowed to be saved or imported again.")) return;
@@ -487,12 +489,11 @@ async function loadStaged() {
     '<div class="row mem"><span style="flex:1"><span class="pill">' + esc(s.type) + '</span> <span class="pill">' + esc(s.provenance) + '</span> ' +
     'score ' + Number(s.score) + ' · seen ' + Number(s.seen_count) + '<div class="c" style="margin-top:.2rem">' + esc(s.content) + '</div>' +
     '<span class="meta">' + esc(s.id) + ' · ' + fmt(s.updated_at) + '</span></span>' +
-    '<button class="p sm" onclick="promoteStaged(decodeURIComponent(\'' + escJs(s.id) + '\'))">Promote</button></div>').join("") : '<span class="muted">Nothing staged.</span>';
+    '<button class="p sm" data-action="promote-staged" data-arg="' + esc(s.id) + '">Promote</button></div>').join("") : '<span class="muted">Nothing staged.</span>';
 }
 async function promoteStaged(id) {
   const r = await call("/staged/" + encodeURIComponent(id) + "/promote", "POST");
   if (r.ok) { toast("Promoted to Inbox"); loadStaged(); loadInbox(); }
-  else toast(r.error || "Promote failed");
 }
 
 let auditRows = [];
@@ -522,9 +523,9 @@ function renderAudit() {
 
 async function loadApps() {
   const a = await call("/oauth/grants");
-  $("apps").innerHTML = a.length ? a.map((g) => '<div class="row mem"><span style="flex:1"><b>' + esc(g.client_name) + '</b> <span class="meta">· ' + esc(g.redirect_uri ? new URL(g.redirect_uri).host || g.redirect_uri : "") +
+  $("apps").innerHTML = a.length ? a.map((g) => '<div class="row mem"><span style="flex:1"><b>' + esc(g.client_name) + '</b> <span class="meta">· ' + esc(safeHost(g.redirect_uri)) +
     ' · connected ' + fmt(g.created_at) + (g.scope && g.scope.length ? ' · ' + esc(g.scope.join(" ")) : '') + ' · ' + esc(g.client_id) + '</span></span>' +
-    '<button class="d sm" onclick="revokeApp(decodeURIComponent(\'' + escJs(g.grant_id) + '\'))">Revoke</button></div>').join("") : "No connected apps.";
+    '<button class="d sm" data-action="revoke-app" data-arg="' + esc(g.grant_id) + '">Revoke</button></div>').join("") : "No connected apps.";
 }
 async function revokeApp(id) { if (confirm("Revoke this app's access? It will need to sign in again.")) { await call("/oauth/grants/" + encodeURIComponent(id), "DELETE"); toast("Revoked"); loadApps(); } }
 
@@ -578,17 +579,17 @@ async function loadAreas() {
   f.length = 2; areaNames.forEach((n) => f.add(new Option(n, n))); f.value = areaNames.includes(cur) || cur === "general" ? cur : "";
   $("areas").innerHTML = r.areas.length ? r.areas.map((a) => '<div class="mem" data-area="' + esc(a.name) + '"><div class="row">' +
     '<b>' + esc(a.name) + '</b><span class="meta">' + a.memories + (a.memories === 1 ? ' memory · ' : ' memories · ') + ({ auto: "created automatically", owner: "created by you" }[a.created_by] || esc(a.created_by)) + '</span><span style="flex:1"></span>' +
-    (a.memories >= 5 ? '<button class="sm" onclick="refreshSummary(decodeURIComponent(\'' + escJs(a.name) + '\'))">Refresh summary</button>' : '') +
-    '<button class="sm" onclick="renameArea(decodeURIComponent(\'' + escJs(a.name) + '\'))">Rename</button>' +
-    (r.areas.length > 1 ? '<button class="sm" onclick="mergeArea(decodeURIComponent(\'' + escJs(a.name) + '\'))">Merge into…</button>' : '') +
-    '<button class="d sm" onclick="removeArea(decodeURIComponent(\'' + escJs(a.name) + '\'))">Remove</button></div>' +
+    (a.memories >= 5 ? '<button class="sm" data-action="refresh-summary">Refresh summary</button>' : '') +
+    '<button class="sm" data-action="rename-area">Rename</button>' +
+    (r.areas.length > 1 ? '<button class="sm" data-action="merge-area">Merge into…</button>' : '') +
+    '<button class="d sm" data-action="remove-area">Remove</button></div>' +
     '<div class="meta">' + esc(a.description || "Description pending.") + (a.aliases.length ? ' · also called: ' + a.aliases.map(esc).join(", ") : '') + '</div>' +
     (a.summary ? '<div class="summary-box"><div class="meta" style="margin-bottom:.25rem">Living summary · updated ' + fmt(a.summary_updated_at) + (a.summary_dirty ? ' (refresh queued)' : '') + '</div>' + esc(a.summary) + '</div>' : '') +
     '</div>').join("")
     : "No areas yet. They appear once a few memories share a project.";
-  $("removed").innerHTML = r.removed.length ? "Removed (won't be created again): " + r.removed.map((n) => esc(n) + ' <button class="sm" onclick="unblockArea(decodeURIComponent(\'' + escJs(n) + '\'))">Allow again</button>').join(" ") : "";
+  $("removed").innerHTML = r.removed.length ? "Removed (won't be created again): " + r.removed.map((n) => esc(n) + ' <button class="sm" data-action="unblock-area" data-arg="' + esc(n) + '">Allow again</button>').join(" ") : "";
   $("runs").innerHTML = r.runs.length ? r.runs.map((x) => '<div class="row mem"><span style="flex:1">' + esc(runLabel(x.run)) + ' · ' + x.changes + ' change' + (x.changes === 1 ? '' : 's') + ' · ' + fmt(x.finished) + (x.undone ? ' · undone' : '') + '</span>' +
-    (x.undone < x.changes ? '<button class="d sm" onclick="undoRun(\'' + escJs(x.run) + '\')">Undo</button>' : '') + '</div>').join("") : "Nothing yet.";
+    (x.undone < x.changes ? '<button class="d sm" data-action="undo-run" data-arg="' + esc(x.run) + '">Undo</button>' : '') + '</div>').join("") : "Nothing yet.";
 }
 async function refreshSummary(name) {
   toast("Refreshing summary for " + name + "…");
@@ -605,8 +606,9 @@ function runLabel(run) {
   if (run.startsWith("batch_")) return "Import " + run;
   return "After a new or edited memory";
 }
-function pickArea(id) {
-  const m = cache[id], chip = document.querySelector('[data-id="' + id + '"] .area');
+function pickArea(id, card) {
+  const m = cache[id], chip = (card || document.querySelector('#tab-' + activeTab + ' [data-id="' + CSS.escape(id) + '"]'))?.querySelector(".area");
+  if (!m || !chip) return;
   const sel = document.createElement("select");
   ["general", ...areaNames].forEach((n) => sel.add(new Option(n, n))); sel.add(new Option("new area…", "\u0000new"));
   sel.value = m.area || "general";
@@ -622,46 +624,48 @@ function pickArea(id) {
     save(area);
   };
   sel.onblur = () => setTimeout(() => { if (document.body.contains(sel)) refresh(); }, 200);
-  async function save(area) { if (!area) return refresh(); const r = await call("/memories/" + id + "/area", "POST", { area }); if (r.ok) toast("Area: " + (r.area || "general")); refresh(); }
+  async function save(area) { if (!area) return refresh(); const r = await call("/memories/" + encodeURIComponent(id) + "/area", "POST", { area }); if (r.ok) toast("Area: " + (r.area || "general")); refresh(); }
 }
-function renameArea(name) {
-  const row = document.querySelector('[data-area="' + name + '"] b');
+function renameArea(name, card) {
+  const row = (card || document.querySelector('[data-area="' + CSS.escape(name) + '"]'))?.querySelector("b");
+  if (!row) return;
   const input = document.createElement("input"); input.value = name; input.style.width = "12em";
   row.replaceWith(input); input.focus(); input.select();
   input.onkeydown = async (e) => {
     if (e.key === "Escape") return loadAreas();
     if (e.key !== "Enter" || input.value.trim() === name) return;
-    const r = await call("/areas/" + name + "/merge", "POST", { into: input.value.trim() });
+    const r = await call("/areas/" + encodeURIComponent(name) + "/merge", "POST", { into: input.value.trim() });
     if (r.ok) toast(r.renamed ? "Renamed to " + r.into : "Merged into " + r.into); refresh();
   };
 }
-function mergeArea(name) {
-  const row = document.querySelector('[data-area="' + name + '"] .row');
+function mergeArea(name, card) {
+  const row = (card || document.querySelector('[data-area="' + CSS.escape(name) + '"]'))?.querySelector(".row");
+  if (!row) return;
   const sel = document.createElement("select"), go = document.createElement("button");
   areaNames.filter((n) => n !== name).forEach((n) => sel.add(new Option(n, n)));
   go.textContent = "Merge"; go.className = "p sm";
-  go.onclick = async () => { if (!confirm("Move all " + name + " memories into " + sel.value + "? " + name + " becomes another name for it.")) return; const r = await call("/areas/" + name + "/merge", "POST", { into: sel.value }); if (r.ok) toast("Merged " + r.memories + " memories into " + r.into); refresh(); };
+  go.onclick = async () => { if (!confirm("Move all " + name + " memories into " + sel.value + "? " + name + " becomes another name for it.")) return; const r = await call("/areas/" + encodeURIComponent(name) + "/merge", "POST", { into: sel.value }); if (r.ok) toast("Merged " + r.memories + " memories into " + r.into); refresh(); };
   row.append(sel, go);
 }
 async function removeArea(name) {
   if (!confirm("Remove the area " + name + "? Its memories become general and are labeled again, and " + name + " won't be created again.")) return;
-  const r = await call("/areas/" + name, "DELETE"); if (r.ok) toast("Removed; " + r.memories + " memories relabeled"); refresh();
+  const r = await call("/areas/" + encodeURIComponent(name), "DELETE"); if (r.ok) toast("Removed; " + r.memories + " memories relabeled"); refresh();
 }
-async function unblockArea(name) { await call("/areas/" + name + "/unblock", "POST"); loadAreas(); }
+async function unblockArea(name) { await call("/areas/" + encodeURIComponent(name) + "/unblock", "POST"); loadAreas(); }
 async function undoRun(run) {
   if (!confirm("Put the memories this run labeled back the way they were? Those labels then count as yours.")) return;
-  const r = await call("/areas/undo-run", "POST", { run: decodeURIComponent(run) }); if (r.ok) toast("Restored " + r.restored + " memories"); refresh();
+  const r = await call("/areas/undo-run", "POST", { run }); if (r.ok) toast("Restored " + r.restored + " memories"); refresh();
 }
 async function loadMerges() {
   const r = await call("/merges");
   $("merges").innerHTML = r.length ? r.map((x) => '<div class="mem"><div class="row"><span style="flex:1">' + (x.kept ? 'Kept the fuller one' : 'Merged') + ' · ' + fmt(x.at) + (x.undone ? ' · undone' : '') + '</span>' +
-    (x.undone ? '' : '<button class="d sm" onclick="undoMerge(' + Number(x.id) + ')">Undo</button>') + '</div>' +
+    (x.undone ? '' : '<button class="d sm" data-action="undo-merge" data-arg="' + Number(x.id) + '">Undo</button>') + '</div>' +
     x.from.map((f) => '<div class="meta">− ' + esc(f.content ?? "(removed)") + '</div>').join("") +
     '<div class="meta">+ ' + esc(x.into.content ?? "(removed)") + '</div></div>').join("") : "Nothing yet.";
 }
 async function undoMerge(id) {
   if (!confirm("Bring back the original memories and remove the merged one?")) return;
-  const r = await call("/merges/undo", "POST", { id }); toast(r.ok ? "Restored " + r.restored + " memories" : r.error); refresh();
+  const r = await call("/merges/undo", "POST", { id }); if (r.ok) toast("Restored " + r.restored + " memories"); refresh();
 }
 
 async function resolveConflict(id, action) {
@@ -713,17 +717,18 @@ async function repairDoctor(action) {
 
 async function refresh() { await Promise.all([loadSettings(), loadInbox(), loadAreas(), loadMerges(), loadList(), loadBatches()]); }
 
-async function act(id, a, replace) { const r = await call("/memories/" + id + "/" + a + (replace ? "?supersede_similar=1" : ""), "POST"); if (r.ok) toast(replace ? "Approved; old memory superseded" : a + "d"); refresh(); }
-async function del(id) { if (confirm("Delete this memory?")) { await call("/memories/" + id, "DELETE"); refresh(); } }
-async function forget(id) { if (confirm("Forget permanently and block re-import?")) { await call("/memories/" + id + "/forget", "POST"); refresh(); } }
-async function undo(id) { if (confirm("Remove every memory from this batch?")) { const r = await call("/batches/" + id + "/undo", "POST"); toast("Removed " + r.removed + (r.restored ? ", restored " + r.restored + " it had replaced" : "")); refresh(); } }
-function edit(id) {
-  const m = cache[id], el = document.querySelector('[data-id="' + id + '"] .c');
+async function act(id, a, replace) { const r = await call("/memories/" + encodeURIComponent(id) + "/" + a + (replace ? "?supersede_similar=1" : ""), "POST"); if (r.ok) toast(replace ? "Approved; old memory superseded" : a + "d"); refresh(); }
+async function del(id) { if (confirm("Delete this memory?")) { await call("/memories/" + encodeURIComponent(id), "DELETE"); refresh(); } }
+async function forget(id) { if (confirm("Forget permanently and block re-import?")) { await call("/memories/" + encodeURIComponent(id) + "/forget", "POST"); refresh(); } }
+async function undo(id) { if (confirm("Remove every memory from this batch?")) { const r = await call("/batches/" + encodeURIComponent(id) + "/undo", "POST"); if (r.ok) toast("Removed " + r.removed + (r.restored ? ", restored " + r.restored + " it had replaced" : "")); refresh(); } }
+function edit(id, card) {
+  const m = cache[id], el = (card || document.querySelector('#tab-' + activeTab + ' [data-id="' + CSS.escape(id) + '"]'))?.querySelector(".c");
+  if (!m || !el) return;
   el.innerHTML = '<textarea rows="3"></textarea><div class="row"><select></select><button class="p sm">Save</button><button class="sm">Cancel</button></div>';
   const ta = el.querySelector("textarea"), sel = el.querySelector("select"), [save, cancel] = el.querySelectorAll("button");
   ta.value = m.content; TYPES.forEach((t) => sel.add(new Option(t, t))); sel.value = m.type;
   cancel.onclick = refresh;
-  save.onclick = async () => { const r = await call("/memories/" + id, "PATCH", { content: ta.value, type: sel.value }); if (r.ok) { toast(r.warning || "Saved & re-embedded"); refresh(); } };
+  save.onclick = async () => { const r = await call("/memories/" + encodeURIComponent(id), "PATCH", { content: ta.value, type: sel.value }); if (r.ok) { toast(r.warning || "Saved & re-embedded"); refresh(); } };
 }
 async function addOne() { const r = await call("/memories", "POST", { content: $("newc").value, type: $("newt").value, status: "active", source: "ui" }); if (r.ok) { $("newc").value = ""; toast(r.duplicate ? "Already exists" : "Added"); refresh(); } }
 async function bulk() {
@@ -778,7 +783,42 @@ document.addEventListener("keydown", (e) => {
     if (!m) return;
     if (e.key === "a" && m.status === "proposed") { e.preventDefault(); act(id, "approve"); }
     else if (e.key === "r" && m.status === "proposed") { e.preventDefault(); act(id, "reject"); }
-    else if (e.key === "e") { e.preventDefault(); edit(id); }
+    else if (e.key === "e") { e.preventDefault(); edit(id, items[kbIndex]); }
+  }
+});
+
+// Delegated click handler for dynamically rendered cards and rows (avoids inline JS string escaping)
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-action]");
+  if (!el) return;
+  const action = el.dataset.action, arg = el.dataset.arg;
+  const memCard = el.closest(".mem[data-id]"), id = memCard?.dataset.id;
+  const areaCard = el.closest(".mem[data-area]"), area = areaCard?.dataset.area;
+  switch (action) {
+    case "approve": if (id) act(id, "approve"); break;
+    case "approve-replace": if (id) act(id, "approve", 1); break;
+    case "reject": if (id) act(id, "reject"); break;
+    case "conflict": if (id && arg) resolveConflict(id, arg); break;
+    case "clear-flag": if (id) clearFlag(id); break;
+    case "touch": if (id) touchMem(id); break;
+    case "evergreen": if (id) setEvergreen(id, arg === "1"); break;
+    case "history": if (id) toggleHistory(id, el); break;
+    case "pick-area": if (id) pickArea(id, memCard); break;
+    case "filter-tag": filterTag(el.dataset.tag || ""); break;
+    case "edit": if (id) edit(id, memCard); break;
+    case "delete": if (id) del(id); break;
+    case "forget": if (id) forget(id); break;
+    case "undo-batch": if (arg) undo(arg); break;
+    case "remove-exclusion": if (arg) removeExclusion(arg); break;
+    case "promote-staged": if (arg) promoteStaged(arg); break;
+    case "revoke-app": if (arg) revokeApp(arg); break;
+    case "refresh-summary": if (area) refreshSummary(area); break;
+    case "rename-area": if (area) renameArea(area, areaCard); break;
+    case "merge-area": if (area) mergeArea(area, areaCard); break;
+    case "remove-area": if (area) removeArea(area); break;
+    case "unblock-area": if (arg) unblockArea(arg); break;
+    case "undo-run": if (arg) undoRun(arg); break;
+    case "undo-merge": if (arg) undoMerge(Number(arg)); break;
   }
 });
 
@@ -788,7 +828,8 @@ $("ftype").onchange = $("fstatus").onchange = $("farea").onchange = $("agentview
 
 const initTab = location.hash.slice(1);
 if (["inbox","memories","areas","import","activity","settings"].includes(initTab)) showTab(initTab);
-refresh(); loadGuide(); loadApps();
+refresh();
+if (activeTab !== "settings") { loadGuide(); loadApps(); }
 </script>
 </body>
 </html>

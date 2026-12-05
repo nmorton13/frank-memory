@@ -3,7 +3,7 @@ import {
   Backup, BACKUP_FORMAT, BACKUP_VERSION, base64ToBuffer, bufferToBase64, contentHash, normalizeTagList, parseBackup, parseStoredTags, TYPE_ORDER,
 } from "../helpers";
 import { writeMemoryTags } from "./tagging";
-import { COLS, EMBED_DIMS, EMBED_MODEL, LOCAL_SETTINGS, Memory, now } from "./types";
+import { COLS, EMBED_DIMS, EMBED_MODEL, hydrateMemory, LOCAL_SETTINGS, Memory, now } from "./types";
 
 export interface BackupDeps {
   sql: SqlStorage;
@@ -20,7 +20,7 @@ export interface BackupDeps {
 
 export async function exportVault(deps: BackupDeps, format: "md" | "json" = "md") {
   const guide = await deps.getOperatingGuide();
-  const memories = deps.sql.exec(`SELECT ${COLS} FROM memories WHERE status != 'rejected' ORDER BY type, created_at`).toArray() as unknown as Memory[];
+  const memories = deps.sql.exec(`SELECT ${COLS} FROM memories WHERE status != 'rejected' ORDER BY type, created_at`).toArray().map((r) => hydrateMemory(r)!);
   if (format === "json") return JSON.stringify({ exported_at: now(), guide, settings: await deps.getSettings(), memories }, null, 2);
   let md = `# frank-memory export (${now()})\n\n## Operating Guide (v${guide.version}, ${guide.updated_at})\n\n${guide.content}\n\n# Memories\n`;
   for (const t of [...TYPE_ORDER, ...new Set(memories.map((m) => m.type).filter((x) => !TYPE_ORDER.includes(x)))]) {
@@ -62,11 +62,16 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
   if ("error" in parsed) return { ok: false, error: parsed.error };
   const b = parsed.backup;
   const sameModel = b.embed_model === EMBED_MODEL;
-  const memories = await Promise.all(b.memories.map(async (m) => {
-    const hash = await contentHash(m.content);
-    const buf = sameModel && m.embedding && m.embedded_hash === hash && m.content_hash === hash ? base64ToBuffer(m.embedding) : null;
-    return { ...m, content_hash: hash, embedding: buf?.byteLength === EMBED_DIMS * 4 ? buf : null };
-  }));
+  let memories: (Omit<typeof b.memories[number], "embedding"> & { embedding: ArrayBuffer | null })[];
+  try {
+    memories = await Promise.all(b.memories.map(async (m) => {
+      const hash = await contentHash(m.content);
+      const buf = sameModel && m.embedding && m.embedded_hash === hash && m.content_hash === hash ? base64ToBuffer(m.embedding) : null;
+      return { ...m, content_hash: hash, embedding: buf?.byteLength === EMBED_DIMS * 4 ? buf : null };
+    }));
+  } catch {
+    return { ok: false, error: "backup contains invalid base64 embedding data" };
+  }
   const count = (table: string) => deps.sql.exec(`SELECT COUNT(*) AS n FROM ${table}`).one().n as number;
   if (!opts.replace && (count("memories") || count("exclusions") || count("batches")))
     return { ok: false, not_empty: true, error: "This vault already has memories. Restoring replaces everything in it; download a backup of it first, then restore with replace." };

@@ -68,12 +68,21 @@ async function api(method, path, body) {
       method,
       headers: accessHeaders(),
       body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
     });
+    if (res.status >= 300 && res.status < 400) {
+      return { ok: false, error: `Unexpected redirect (HTTP ${res.status}) — check Cloudflare Access service token`, status: res.status };
+    }
     const text = await res.text();
+    const isJson = (res.headers.get("content-type") || "").includes("json");
     let data;
-    try { data = JSON.parse(text); } catch { data = { raw: text }; }
+    try { data = JSON.parse(text); } catch { data = null; }
     if (!res.ok) {
-      return { ok: false, error: (data && data.error) || `HTTP ${res.status}`, data, status: res.status };
+      return { ok: false, error: (data && data.error) || `HTTP ${res.status}`, data: data ?? { raw: text }, status: res.status };
+    }
+    if (!isJson || data === null) {
+      return { ok: false, error: "Expected JSON response (check Cloudflare Access / FM_URL)", status: res.status };
     }
     return { ok: true, data };
   } catch (e) {
@@ -134,7 +143,7 @@ async function main() {
     if (source_date) body.source_date = source_date;
     const r = await api("POST", "/api/memories", body);
     if (!r.ok) out(r, 1);
-    out({ ok: !!r.data?.ok, data: r.data, error: r.data?.error }, r.data?.ok === false ? 1 : 0);
+    out({ ok: !!r.data?.ok, data: r.data, error: r.data?.error }, r.data?.ok ? 0 : 1);
   }
 
   if (cmd === "session") {
@@ -150,7 +159,7 @@ async function main() {
     const source = flag("--source") || "fm session";
     const r = await api("POST", "/api/sessions", { content, source });
     if (!r.ok) out(r, 1);
-    out({ ok: !!r.data?.ok, data: r.data, error: r.data?.error }, r.data?.ok === false ? 1 : 0);
+    out({ ok: !!r.data?.ok, data: r.data, error: r.data?.error }, r.data?.ok ? 0 : 1);
   }
 
   usage(`unknown command: ${cmd}`);

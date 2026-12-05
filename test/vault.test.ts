@@ -1660,3 +1660,59 @@ describe("lightweight cross-area entity tags", () => {
     expect(ids).not.toContain(otherRepo.id);
   });
 });
+
+describe("characterization: healthStatus, listBatches, export", () => {
+  it("reports healthy status and lists import batches", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const imp = await h.vault.bulkRemember({
+      items: [{ content: "Sam uses Cloudflare Workers for frank-memory.", type: "fact" }],
+      source: "import test",
+      actor: "ui",
+    });
+    expect(imp.ok).toBe(true);
+    const health = await h.vault.healthStatus();
+    expect(health.ok).toBe(true);
+    expect(health.counts.active).toBe(1);
+    const batches = await h.vault.listBatches();
+    expect(batches.length).toBe(1);
+    expect(batches[0].id).toBe((imp as { batch_id?: string }).batch_id);
+  });
+
+  it("exports markdown and json with active memories", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    await h.vault.remember({ content: "Sam prefers SQLite for small services.", type: "preference", actor: "ui" });
+    const md = await h.vault.export("md");
+    expect(md).toContain("Sam prefers SQLite for small services.");
+    const exported = JSON.parse(await h.vault.export("json"));
+    expect(exported.memories.length).toBe(1);
+    expect(exported.memories[0].content).toBe("Sam prefers SQLite for small services.");
+    expect(Array.isArray(exported.memories[0].tags)).toBe(true);
+  });
+
+  it("hydrates tags as arrays on getHistory after-nodes and rejects malformed backup inputs cleanly", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const v1 = await h.vault.remember({ content: "Sam uses Node 20 for local dev.", type: "fact", actor: "ui" });
+    const v2 = await h.vault.remember({ content: "Sam uses Node 22 for local dev.", type: "fact", supersedes: v1.id as string, actor: "ui" });
+    const hist = await h.vault.getHistory(v1.id as string);
+    expect(hist.ok).toBe(true);
+    expect((hist as any).chain.length).toBe(2);
+    expect(Array.isArray((hist as any).chain[1].tags)).toBe(true);
+    expect((hist as any).chain[1].id).toBe(v2.id);
+
+    const b = await h.vault.backup();
+    const badBase64 = { ...b, memories: b.memories.map((m) => ({ ...m, embedding: "!!!not-base64!!!" })) };
+    const r1 = await h.vault.restore(badBase64, { replace: true });
+    expect(r1.ok).toBe(false);
+
+    const arraySettings = { ...b, settings: ["not", "an", "object"] };
+    const r2 = await h.vault.restore(arraySettings, { replace: true });
+    expect(r2.ok).toBe(false);
+
+    const badSession = {
+      ...b,
+      sessions: [{ id: "sess_1", content: "hi", source: null, content_hash: "abc", status: "bogus", created_at: "2026-01-01T00:00:00.000Z", digested_at: null }],
+    };
+    const r3 = await h.vault.restore(badSession, { replace: true });
+    expect(r3.ok).toBe(false);
+  });
+});

@@ -1,4 +1,5 @@
 // Core pure helpers: types, hashing, import parsing, secrets, timeouts, slimming, staleness, owner/client tags.
+import { parseStoredTags } from "./tags";
 
 // No "task" type: to-dos and open loops belong in the agent's own tools or a work log, not durable memory.
 export const MEMORY_TYPES = ["fact", "preference", "avoid", "decision", "note", "project"] as const;
@@ -88,8 +89,6 @@ export function coerceItems(arr: unknown[]): ImportItem[] {
 
 export const isMemoryType = (t: unknown): t is MemoryType =>
   typeof t === "string" && (MEMORY_TYPES as readonly string[]).includes(t);
-export const isMemoryStatus = (t: unknown): t is MemoryStatus =>
-  typeof t === "string" && (MEMORY_STATUSES as readonly string[]).includes(t);
 
 /** Order memory types are grouped in when whole areas are returned (and in the Markdown export). */
 export const TYPE_ORDER = ["fact", "preference", "avoid", "decision", "project", "note"];
@@ -237,7 +236,7 @@ export function slimMemory(m: {
   const day = (s?: string | null) => (s ? s.slice(0, 10) : undefined);
   const out: Record<string, unknown> = { id: m.id, type: m.type, status: m.status, content: m.content };
   if (m.area) out.area = m.area;
-  const tags = Array.isArray(m.tags) ? m.tags : (typeof m.tags === "string" && m.tags !== "[]" ? (() => { try { const a = JSON.parse(m.tags); return Array.isArray(a) ? a : []; } catch { return []; } })() : []);
+  const tags = Array.isArray(m.tags) ? m.tags : parseStoredTags(m.tags);
   if (tags.length) out.tags = tags;
   if (m.source) out.source = m.source;
   if (m.source_date) out.source_date = m.source_date;

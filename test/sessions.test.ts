@@ -206,28 +206,21 @@ describe("session learning vault", () => {
     expect(r.ok).toBe(false);
     expect(r.error).toMatch(/too long/);
   });
-});
 
-describe("stripSessionTranscript", () => {
-  it("drops tool bulk and caps under the session size budget", async () => {
-    const { stripSessionTranscript } = await import("../src/helpers");
-    const lines = [];
-    for (let i = 0; i < 40; i++) {
-      lines.push(JSON.stringify({
-        type: i % 2 === 0 ? "user" : "assistant",
-        message: {
-          role: i % 2 === 0 ? "user" : "assistant",
-          content: [
-            { type: "text", text: `Turn ${i}: ` + "word ".repeat(200) },
-            { type: "tool_result", content: "HUGE ".repeat(5000) },
-          ],
-        },
-      }));
-    }
-    const out = stripSessionTranscript(lines.join("\n"), 14_000);
-    expect(out.length).toBeLessThanOrEqual(14_000);
-    expect(out).not.toContain("HUGE");
-    expect(out).toContain("User:");
-    expect(out).toContain("Assistant:");
+  it("purges matching staged candidates when forget is called", async () => {
+    const h = createVault({ approvalMode: "auto" });
+    const nowIso = new Date().toISOString();
+    const m = await h.vault.remember({ content: "Sam keeps a spare key under the porch.", type: "fact", actor: "ui" });
+    const hash = (h.db.prepare(`SELECT content_hash FROM memories WHERE id = ?`).get(m.id) as any).content_hash;
+    h.db.prepare(`INSERT INTO staged_candidates(id, content, type, provenance, score, seen_count, session_id, content_hash, embedding, created_at, updated_at)
+      VALUES ('stg_1', 'Sam keeps a spare key under the porch.', 'fact', 'inferred', 5, 1, NULL, ?, NULL, ?, ?)`).run(hash, nowIso, nowIso);
+    h.db.prepare(`INSERT INTO staged_candidates(id, content, type, provenance, score, seen_count, session_id, content_hash, embedding, created_at, updated_at)
+      VALUES ('stg_2', 'Sam has a secret phrase unicorn-banana.', 'note', 'inferred', 5, 1, NULL, 'hash_other', NULL, ?, ?)`).run(nowIso, nowIso);
+
+    await h.vault.forget({ id: m.id, actor: "ui" });
+    expect((await h.vault.listStaged()).staged.map((s: any) => s.id)).toEqual(["stg_2"]);
+
+    await h.vault.forget({ query: "unicorn-banana", actor: "ui" });
+    expect((await h.vault.listStaged()).staged).toHaveLength(0);
   });
 });

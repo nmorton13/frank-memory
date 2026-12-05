@@ -1,5 +1,5 @@
 // Retention configuration and versioned full-vault backup format/validation.
-import { MEMORY_STATUSES, MEMORY_TYPES } from "./core";
+import { isSessionProvenance, MEMORY_STATUSES, MEMORY_TYPES } from "./core";
 import { normalizeArea } from "./areas";
 
 /** How long history is kept before the daily cleanup removes it. 0 = keep forever. */
@@ -31,6 +31,7 @@ export const BACKUP_FORMAT = "frank-memory-backup";
 export const BACKUP_VERSION = 1;
 /** Types the memories table accepts, including legacy "task" rows. */
 const STORED_TYPES = [...MEMORY_TYPES, "task"];
+const SESSION_STATUSES = ["pending", "digested", "failed"] as const;
 
 export interface BackupMemory {
   id: string; content: string; type: string; status: string; supersedes: string | null; source: string | null;
@@ -94,27 +95,29 @@ export function parseBackup(x: unknown): { backup: Backup } | { error: string } 
   const optCount = (v: unknown) => v === null || v === undefined || (Number.isInteger(v) && (v as number) >= 0);
   const optFlag = (v: unknown) => v === null || v === undefined || typeof v === "boolean" || v === 0 || v === 1;
   const optTags = (v: unknown) => v === null || v === undefined || (Array.isArray(v) && v.every(str));
-  const optProv = (v: unknown) => v === null || v === undefined || typeof v === "string";
   const problem =
     list("memories", (m) => id(m.id) && str(m.content) && m.content.trim() && STORED_TYPES.includes(m.type) &&
       (MEMORY_STATUSES as readonly string[]).includes(m.status) && str(m.created_at) && str(m.updated_at) &&
       [m.source, m.content_hash, m.source_date, m.confirmed_at, m.embedded_hash, m.embedding,
         m.area, m.area_source, m.area_hint, m.flagged_reason, m.provenance].every(opt) &&
       [m.supersedes, m.batch_id, m.similar_to].every(optId) &&
-      optCount(m.helpful_count) && optCount(m.harmful_count) && optCount(m.seen_count) && optFlag(m.evergreen) && optTags(m.tags) && optProv(m.provenance)) ??
+      optCount(m.helpful_count) && optCount(m.harmful_count) && optCount(m.seen_count) && optFlag(m.evergreen) && optTags(m.tags)) ??
     (o.areas === undefined ? null : list("areas", (a) => areaName(a.name) && Array.isArray(a.aliases) && a.aliases.every(str) && str(a.description) &&
       str(a.created_by) && str(a.created_at) && [a.embedding, a.summary, a.summary_updated_at].every(opt))) ??
     list("exclusions", (e) => id(e.id) && str(e.pattern_hash) && str(e.created_at) && opt(e.description)) ??
     list("batches", (b) => id(b.id) && str(b.created_at) && Number.isInteger(b.added) && opt(b.source) && opt(b.undone_at)) ??
     list("guide_history", (g) => Number.isInteger(g.version) && str(g.content) && str(g.updated_at) && opt(g.actor)) ??
     list("audit", (a) => str(a.action) && str(a.timestamp) && opt(a.memory_id) && opt(a.actor) && opt(a.details)) ??
-    (o.sessions === undefined ? null : list("sessions", (s) => id(s.id) && str(s.content) && str(s.content_hash) && str(s.status) && str(s.created_at) && opt(s.source) && opt(s.digested_at))) ??
-    (o.staged_candidates === undefined ? null : list("staged_candidates", (s) => id(s.id) && str(s.content) && str(s.type) && str(s.provenance) &&
-      Number.isInteger(s.score) && Number.isInteger(s.seen_count) && str(s.content_hash) && str(s.created_at) && str(s.updated_at) &&
+    (o.sessions === undefined ? null : list("sessions", (s) => id(s.id) && str(s.content) && str(s.content_hash) &&
+      (SESSION_STATUSES as readonly string[]).includes(s.status) && str(s.created_at) && opt(s.source) && opt(s.digested_at))) ??
+    (o.staged_candidates === undefined ? null : list("staged_candidates", (s) => id(s.id) && str(s.content) &&
+      STORED_TYPES.includes(s.type) && isSessionProvenance(s.provenance) &&
+      Number.isInteger(s.score) && s.score >= 0 && s.score <= 8 &&
+      Number.isInteger(s.seen_count) && s.seen_count >= 1 && str(s.content_hash) && str(s.created_at) && str(s.updated_at) &&
       opt(s.session_id) && opt(s.embedding)));
   if (problem) return { error: problem };
   if (!o.guide || !str(o.guide.content) || !o.guide.content.trim() || !Number.isInteger(o.guide.version) || !str(o.guide.updated_at)) return { error: "guide is malformed" };
-  if (!o.settings || typeof o.settings !== "object" || !Object.values(o.settings).every(str)) return { error: "settings must map names to strings" };
+  if (!o.settings || typeof o.settings !== "object" || Array.isArray(o.settings) || !Object.values(o.settings).every(str)) return { error: "settings must map names to strings" };
   if (o.settings.blocked_areas !== undefined) {
     let blocked: unknown; try { blocked = JSON.parse(o.settings.blocked_areas); } catch { blocked = null; }
     if (!Array.isArray(blocked) || !blocked.every(areaName)) return { error: "settings.blocked_areas is malformed" };

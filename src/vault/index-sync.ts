@@ -1,7 +1,7 @@
 // Embeddings and durable Vectorize index synchronization.
 import type { Env } from "../env";
 import { AI_TIMEOUT_MS, chunk, VECTORIZE_TIMEOUT_MS, withTimeout } from "../helpers";
-import { deleteJob, dueJobs, enqueueIndexJobs, failJob, hasJob } from "./jobs";
+import { deleteJob, dueJobs, failJob, hasJob } from "./jobs";
 import { EMBED_MODEL, INDEX_BATCH } from "./types";
 
 /** Embed texts; returns null (never throws) if Workers AI is unavailable. */
@@ -18,10 +18,6 @@ export async function embedTexts(env: Env, texts: string[]): Promise<number[][] 
     console.warn("embedding unavailable:", (e as Error).message);
     return null;
   }
-}
-
-export function queueIndexJobs(sql: SqlStorage, ids: string[], reembed = false) {
-  enqueueIndexJobs(sql, ids, reembed);
 }
 
 export async function syncIndexJobs(

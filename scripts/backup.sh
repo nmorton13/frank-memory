@@ -7,6 +7,7 @@
 # Never prints secrets. Keeps the file only if it is a complete backup.
 set -euo pipefail
 U=${FM_URL:?set FM_URL to the vault origin, e.g. https://memory.example.com}
+U=${U%/}
 : "${CF_ACCESS_CLIENT_ID:?set CF_ACCESS_CLIENT_ID to the Access service token client ID}"
 : "${CF_ACCESS_CLIENT_SECRET:?set CF_ACCESS_CLIENT_SECRET to the Access service token secret}"
 OUT=${1:-.}

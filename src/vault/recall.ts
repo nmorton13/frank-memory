@@ -9,7 +9,7 @@ import {
   VECTORIZE_TIMEOUT_MS, withTimeout,
 } from "../helpers";
 import { listKnownTags } from "./tagging";
-import { COLS, FRESH_WINDOW_MS, Memory, RecallHit, RecallWhy, TAG_EXPANSION_MAX } from "./types";
+import { COLS, FRESH_WINDOW_MS, hydrateMemory, Memory, RecallHit, RecallWhy, TAG_EXPANSION_MAX } from "./types";
 
 export interface RecallDeps {
   sql: SqlStorage;
@@ -125,7 +125,8 @@ function isOtherRepoPref(m: Memory, targetArea?: string | null): boolean {
 function preferencesThatFit(sql: SqlStorage, input: { status?: string }, budgetTokens: number, maxRows: number, staleDays: number, targetArea?: string | null): { rows: Memory[]; total: number } {
   const w = `${input.status ? "status = ?" : "status IN ('active','proposed')"} AND area IS NULL AND type IN ('preference','avoid')`;
   const args: unknown[] = input.status ? [input.status] : [];
-  const all = (sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY (confirmed_at IS NULL), updated_at DESC`, ...args).toArray() as unknown as Memory[])
+  const all = sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY (confirmed_at IS NULL), updated_at DESC`, ...args).toArray()
+    .map((r) => hydrateMemory(r)!)
     .filter((m) => !isOtherRepoPref(m, targetArea));
   const total = all.length;
   const rows: Memory[] = [];
@@ -163,7 +164,7 @@ function wholeArea(
     const stat = sql.exec(`SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(content)), 0) AS n FROM memories WHERE ${w}`, ...args).one();
     if (Number(stat.c) > maxRows || Number(stat.n) > budget) return null;
   }
-  const raw = sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY updated_at DESC`, ...args).toArray() as unknown as Memory[];
+  const raw = sql.exec(`SELECT ${COLS} FROM memories WHERE ${w} ORDER BY updated_at DESC`, ...args).toArray().map((r) => hydrateMemory(r)!);
   const rows = area === null && targetArea ? raw.filter((m) => !isOtherRepoPref(m, targetArea)) : raw;
   if (rows.length > maxRows) return null;
   if (rows.reduce((n, m) => n + JSON.stringify(slimMemory(m, { staleDays })).length, 0) > budget) return null;

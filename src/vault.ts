@@ -2,20 +2,17 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
 import { defaultGuide } from "./guide";
 import {
-  Backup, bestMatch, chatText, classifySimilarity, CLEF_MIN_CONFLICT, coerceItems, contentHash,
-  AREA_SUMMARY_MIN_MEMORIES, fillOwner, ImportItem, isMemoryStatus, isMemoryType, looksLikeSecret,
-  MAX_CONTENT_LEN, MAX_GUIDE_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MemoryStatus, MemoryType,
-  metadataProblem, namesNoOne, normalizeArea, normalizeTag, parseQuality, parseRetentionDays, parseStoredTags, PROJECT_STALE_DAYS,
-  QUALITY_MODEL, QUALITY_TIMEOUT_MS, qualityPrompt, Retention, RETENTION_DEFAULTS, RETENTION_KEYS,
-  retentionCutoff, sha256Hex, splitImportText, unitVector, withTimeout,
+  Backup, chatText, contentHash, AREA_SUMMARY_MIN_MEMORIES, fillOwner, isMemoryType, looksLikeSecret,
+  MAX_CONTENT_LEN, MAX_GUIDE_LEN, MemoryStatus, MemoryType, metadataProblem, namesNoOne, normalizeArea,
+  normalizeTag, parseQuality, parseRetentionDays, PROJECT_STALE_DAYS, QUALITY_MODEL, QUALITY_TIMEOUT_MS,
+  qualityPrompt, Retention, RETENTION_DEFAULTS, RETENTION_KEYS, retentionCutoff, sha256Hex, withTimeout,
 } from "./helpers";
 import {
-  AREA_JOB_MAX_ATTEMPTS, CLEANUP_EVERY_MS, COLS, EMBED_MODEL, FORGET_PAGE, ListFilters, Memory,
-  MERGE_JOB_MAX_ATTEMPTS, newId, now, PHRASE_MATCH, RecallHit, SESSION_DIGEST_MAX_ATTEMPTS, TAG_JOB_MAX_ATTEMPTS,
+  CLEANUP_EVERY_MS, COLS, FORGET_PAGE, hydrateMemory, ListFilters, Memory, newId, now, PHRASE_MATCH, setSetting,
 } from "./vault/types";
 import { migrateVault } from "./vault/schema";
-import { countJobs, earliestJobAt, jobStats, resetFailingJobs } from "./vault/jobs";
-import { embedTexts, getIndexStatus, queueIndexJobs, syncIndexJobs } from "./vault/index-sync";
+import { earliestJobAt, enqueueIndexJobs } from "./vault/jobs";
+import { embedTexts, getIndexStatus, syncIndexJobs } from "./vault/index-sync";
 import { clearMemoryTags, queueTag, tagInBackground } from "./vault/tagging";
 import {
   areaDefs as listAreaDefs, areaRuns as getAreaRuns, blockedAreas as getBlockedAreas,
@@ -30,12 +27,14 @@ import { listMerges as queryMerges, mergeInBackground, queueMerge as enqueueMerg
 import { judgeConflicts, recallMemories } from "./vault/recall";
 import { backupVault, exportVault, restoreVault } from "./vault/backup";
 import {
+  CONFLICTS_SQL, DiagnosticsDeps, doctorVault, ELIGIBLE_AREA_SQL, FLAGGED_SQL, healthStatus as getHealthStatus,
+  repairDoctorVault, STALE_PROJECT_SQL,
+} from "./vault/diagnostics";
+import { bulkRememberVault, ImportDeps, listBatchesVault, undoBatchVault } from "./vault/import";
+import {
   digestSessionsInBackground, expireSessions, expireStaged, listSessions as querySessions,
   listStaged as queryStaged, logSession as doLogSession, promoteStaged,
 } from "./vault/sessions";
-
-export { EMBED_MODEL };
-export type { ListFilters, Memory, RecallHit };
 
 /**
  * One vault = one Durable Object (SQLite backend). Address with
@@ -118,24 +117,20 @@ export class MemoryVault extends DurableObject<Env> {
     this.sql.exec(`INSERT INTO audit(action, memory_id, actor, details, timestamp) VALUES (?, ?, ?, ?, ?)`,
       action, memoryId, actor, details === undefined ? null : JSON.stringify(details), now());
   }
-  private hydrate(r: Record<string, unknown> | undefined): Memory | null {
-    if (!r) return null;
-    return { ...(r as unknown as Memory), tags: parseStoredTags(r.tags) };
-  }
   private get(id: string): Memory | null {
-    return this.hydrate(this.sql.exec(`SELECT ${COLS} FROM memories WHERE id = ?`, id).toArray()[0]);
+    return hydrateMemory(this.sql.exec(`SELECT ${COLS} FROM memories WHERE id = ?`, id).toArray()[0]);
   }
   private isExcluded(hash: string) {
     return this.sql.exec(`SELECT 1 FROM exclusions WHERE pattern_hash = ? LIMIT 1`, hash).toArray().length > 0;
   }
   private findByHash(hash: string): Memory | null {
     // Copies can exist (a restated fact next to its superseded original), so prefer the current one.
-    return (this.sql.exec(`SELECT ${COLS} FROM memories WHERE content_hash = ? AND status != 'rejected'
-      ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END LIMIT 1`, hash).toArray()[0] as unknown as Memory) ?? null;
+    return hydrateMemory(this.sql.exec(`SELECT ${COLS} FROM memories WHERE content_hash = ? AND status != 'rejected'
+      ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END LIMIT 1`, hash).toArray()[0]);
   }
 
   private embed(texts: string[]) { return embedTexts(this.env, texts); }
-  private queueIndex(ids: string[], reembed = false) { queueIndexJobs(this.sql, ids, reembed); }
+  private queueIndex(ids: string[], reembed = false) { enqueueIndexJobs(this.sql, ids, reembed); }
   private syncIndex(ids?: string[]) { return syncIndexJobs(this.sql, this.env, this.indexing, () => this.scheduleAlarm(), ids); }
 
   /** Queue and sync in one step; the result is what write responses report. */
@@ -156,7 +151,7 @@ export class MemoryVault extends DurableObject<Env> {
     const nextJob = earliestJobAt(this.sql);
     const areaWork = this.sql.exec(`SELECT MIN(t) AS t FROM (
         SELECT CASE WHEN EXISTS (SELECT 1 FROM areas WHERE embedding IS NULL) THEN ? END AS t
-        UNION ALL SELECT CASE WHEN EXISTS (SELECT 1 FROM areas a WHERE a.summary_dirty = 1 AND (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?) THEN ? END)`,
+        UNION ALL SELECT CASE WHEN EXISTS (SELECT 1 FROM areas a WHERE a.summary_dirty = 1 AND ${ELIGIBLE_AREA_SQL}) THEN ? END)`,
       soon, AREA_SUMMARY_MIN_MEMORIES, soon).one().t as string | null;
     const jobAt = nextJob && areaWork ? (nextJob < areaWork ? nextJob : areaWork) : (nextJob ?? areaWork);
     const at = jobAt ? Math.min(cleanupAt, Math.max(Date.parse(jobAt), Date.now() + 1000)) : cleanupAt;
@@ -214,13 +209,19 @@ export class MemoryVault extends DurableObject<Env> {
       id, content, type, input.source ?? null, hash, t, t, input.similar_to ?? null, input.provenance ?? null, input.seen_count ?? null,
     );
     this.audit("remember", id, input.actor, { type, status: "proposed", provenance: input.provenance, seen_count: input.seen_count, session: true });
-    this.labelArea(id);
+    await this.afterInsert(id, hash);
+    return { ok: true, id };
+  }
+
+  /** Queue background labeling, tagging, merge check, area promotion, indexing, and alarm for a newly inserted memory. */
+  private async afterInsert(id: string, hash: string, opts?: { area?: string; extraIndexIds?: string[] }) {
+    this.labelArea(id, opts?.area !== undefined ? { explicit: opts.area } : undefined);
     queueTag(this.sql, id, hash);
     this.queueMerge(id);
     this.promoteAreas();
-    await this.indexNow([id]);
+    const idx = await this.indexNow(opts?.extraIndexIds ? [id, ...opts.extraIndexIds] : [id]);
     await this.scheduleAlarm();
-    return { ok: true, id };
+    return idx;
   }
 
   async logSession(input: { content: string; source?: string; actor?: string }) {
@@ -238,7 +239,11 @@ export class MemoryVault extends DurableObject<Env> {
   async remember(input: {
     content: string; type?: string; source?: string; status?: string; supersedes?: string;
     source_date?: string; area?: string; actor?: string; owner_requested?: boolean;
-  }) {
+  }): Promise<{
+    ok: boolean; id?: string; status?: MemoryStatus | "not_stored" | "excluded"; type?: MemoryType;
+    supersedes?: string | null; area?: string; note?: string; duplicate?: boolean; message?: string;
+    error?: string; reason?: string; indexed?: number; index_pending?: number; warning?: string;
+  }> {
     const actor = input.actor ?? "agent";
     const content = (input.content ?? "").trim();
     if (!content) return { ok: false, error: "content is empty" };
@@ -273,30 +278,10 @@ export class MemoryVault extends DurableObject<Env> {
     const dup = this.findByHash(hash);
     let note: string | undefined;
     if (dup) {
-      const existing = { ok: true, duplicate: true, id: dup.id, status: dup.status, message: "Identical memory already exists." };
-      if (supersedes === dup.id) return existing;
-      if (dup.status === "superseded") {
-        // Restating wording that was replaced makes it current again, replacing whatever replaced it.
-        supersedes ??= this.currentReplacement(dup.id);
-        if (!supersedes) return existing;
-        note = `This wording was replaced earlier (${dup.id}); stored again so it replaces ${supersedes}.`;
-      } else if (!supersedes) {
-        return existing;
-      } else if (dup.status === "proposed") {
-        // Already waiting for approval: approving it will also retire the old memory.
-        if (dup.supersedes && dup.supersedes !== supersedes)
-          return { ok: false, duplicate: true, id: dup.id, status: dup.status, error: `Identical memory ${dup.id} is pending approval and already set to replace ${dup.supersedes}.` };
-        this.sql.exec(`UPDATE memories SET supersedes = ? WHERE id = ?`, supersedes, dup.id);
-        this.audit("link_supersedes", dup.id, actor, { supersedes });
-        return { ...existing, supersedes, message: `Identical memory is already pending approval; approving it will also replace ${supersedes}.` };
-      } else if (status === "active") {
-        this.markSuperseded(supersedes, dup.id, actor);
-        const idx = await this.indexNow([supersedes]);
-        return { ...existing, supersedes, message: `Identical memory is already active; ${supersedes} is now superseded by it.`, ...idx };
-      } else {
-        // Review mode: store a proposed copy that carries the replacement; approving it merges into the active one.
-        note = `Identical memory ${dup.id} is already active; approving this proposal makes it replace ${supersedes}.`;
-      }
+      const handled = await this.handleDuplicate(dup, supersedes, status, actor);
+      if (handled.done) return handled.response;
+      supersedes = handled.supersedes;
+      note = handled.note;
     }
 
     // Agents' new wording is checked first; the owner's own writes, and memories the owner asked for, are not.
@@ -319,14 +304,36 @@ export class MemoryVault extends DurableObject<Env> {
       status === "active" && actor === "ui" ? t : null, t, t);
     if (supersedes && status === "active") this.markSuperseded(supersedes, id, actor);
     this.audit("remember", id, actor, { type, status, supersedes });
-    this.labelArea(id, { explicit: input.area });
-    queueTag(this.sql, id, hash);
-    this.queueMerge(id);
-    this.promoteAreas();
+    const idx = await this.afterInsert(id, hash, { area: input.area, extraIndexIds: supersedes ? [supersedes] : undefined });
     const area = this.get(id)?.area ?? null;
-    const idx = await this.indexNow(supersedes ? [id, supersedes] : [id]);
-    await this.scheduleAlarm();
     return { ok: true, id, status, type, supersedes, ...(area ? { area } : {}), ...(note ? { note } : {}), ...idx };
+  }
+
+  private async handleDuplicate(dup: Memory, supersedes: string | null, status: MemoryStatus, actor: string) {
+    const existing = { ok: true, duplicate: true, id: dup.id, status: dup.status, message: "Identical memory already exists." };
+    if (supersedes === dup.id) return { done: true as const, response: existing };
+    if (dup.status === "superseded") {
+      // Restating wording that was replaced makes it current again, replacing whatever replaced it.
+      const target = supersedes ?? this.currentReplacement(dup.id);
+      if (!target) return { done: true as const, response: existing };
+      return { done: false as const, supersedes: target, note: `This wording was replaced earlier (${dup.id}); stored again so it replaces ${target}.` };
+    }
+    if (!supersedes) return { done: true as const, response: existing };
+    if (dup.status === "proposed") {
+      // Already waiting for approval: approving it will also retire the old memory.
+      if (dup.supersedes && dup.supersedes !== supersedes)
+        return { done: true as const, response: { ok: false, duplicate: true, id: dup.id, status: dup.status, error: `Identical memory ${dup.id} is pending approval and already set to replace ${dup.supersedes}.` } };
+      this.sql.exec(`UPDATE memories SET supersedes = ? WHERE id = ?`, supersedes, dup.id);
+      this.audit("link_supersedes", dup.id, actor, { supersedes });
+      return { done: true as const, response: { ...existing, supersedes, message: `Identical memory is already pending approval; approving it will also replace ${supersedes}.` } };
+    }
+    if (status === "active") {
+      this.markSuperseded(supersedes, dup.id, actor);
+      const idx = await this.indexNow([supersedes]);
+      return { done: true as const, response: { ...existing, supersedes, message: `Identical memory is already active; ${supersedes} is now superseded by it.`, ...idx } };
+    }
+    // Review mode: store a proposed copy that carries the replacement; approving it merges into the active one.
+    return { done: false as const, supersedes, note: `Identical memory ${dup.id} is already active; approving this proposal makes it replace ${supersedes}.` };
   }
 
   /**
@@ -364,156 +371,36 @@ export class MemoryVault extends DurableObject<Env> {
     this.audit("supersede", oldId, actor, { by: byId });
   }
 
-  /**
-   * Import many items under one undoable batch. Exact duplicates (normalized hash), excluded and secret-like
-   * items are skipped. When embeddings are available, each item is also compared with existing memories
-   * (active, proposed, superseded) and with earlier items in the same batch:
-   *  - near-identical wording with the same numbers/negations -> skipped as a near-duplicate;
-   *  - similar (possibly an update or a contradiction) -> stored with similar_to: 'proposed' for review in review mode,
-   *    'active' and flagged as a possible conflict in auto mode;
-   *  - otherwise -> stored 'active'.
-   */
-  async bulkRemember(input: { items?: unknown[]; text?: string; source?: string; actor?: string }) {
-    const actor = input.actor ?? "import";
-    const batchMeta = metadataProblem({ source: input.source });
-    if (batchMeta) return { ok: false, error: batchMeta.error };
-    if ((input.items?.length ?? 0) > MAX_IMPORT_ITEMS) return { ok: false, error: `too many items: at most ${MAX_IMPORT_ITEMS} per import; split it into batches` };
-    if (typeof input.text === "string" && input.text.length > MAX_IMPORT_TEXT) return { ok: false, error: `text too long: at most ${MAX_IMPORT_TEXT} characters per import; split it into batches` };
-    const items: ImportItem[] = input.items ? coerceItems(input.items) : splitImportText(typeof input.text === "string" ? input.text : "");
-    if (items.length > MAX_IMPORT_ITEMS) return { ok: false, error: `too many items: the text splits into ${items.length}, at most ${MAX_IMPORT_ITEMS} per import; split it into batches` };
-    const batchId = newId("batch"); const t = now();
-    const auto = this.approvalMode() === "auto";
-    let duplicates = 0, excluded = 0, secrets = 0, invalid = 0;
-    const seen = new Set<string>();
-    const candidates: (ImportItem & { content: string; hash: string })[] = [];
-    for (const it of items) {
-      const content = it.content.trim();
-      if (!content || content.length > MAX_CONTENT_LEN) { invalid++; continue; }
-      if (looksLikeSecret(content)) { secrets++; continue; }
-      const meta = metadataProblem(it);
-      if (meta) { if (meta.kind === "secret") secrets++; else invalid++; continue; }
-      const hash = await contentHash(content);
-      if (seen.has(hash) || this.findByHash(hash)) { duplicates++; continue; }
-      if (this.isExcluded(hash)) { excluded++; continue; }
-      seen.add(hash);
-      candidates.push({ ...it, content, hash });
-    }
-
-    const vecs = candidates.length ? await this.embed(candidates.map((c) => c.content)) : null;
-    type PoolItem = { id: string; content: string; vec: Float32Array };
-    const pool: PoolItem[] = [];
-    if (vecs) {
-      for (const r of this.sql.exec(`SELECT id, content, embedding FROM memories WHERE status IN ('active','proposed','superseded') AND embedding IS NOT NULL AND embedded_hash = content_hash`))
-        pool.push({ id: r.id as string, content: r.content as string, vec: unitVector(new Float32Array(r.embedding as ArrayBuffer)) });
-    }
-
-    const nearDuplicates: { content: string; matches_id: string; matches: string; similarity: number }[] = [];
-    const areas = this.areaDefs();
-    const inserted: { id: string; type: string; status: string; content: string }[] = [];
-    const review: { id: string; similar_to: string; similarity: number }[] = [];
-    candidates.forEach((c, i) => {
-      // Check again: a forget or an identical save may have landed while we waited for embeddings.
-      // From here to the inserts nothing awaits, so no other request can interleave.
-      if (this.isExcluded(c.hash)) { excluded++; return; }
-      if (this.findByHash(c.hash)) { duplicates++; return; }
-      let status: MemoryStatus = "active";
-      let similarTo: string | null = null, similarity = 0;
-      let unit: Float32Array | null = null;
-      if (vecs) {
-        unit = unitVector(vecs[i]);
-        const best = bestMatch(unit, pool);
-        const verdict = best ? classifySimilarity(best.sim, c.content, best.item.content) : "new";
-        if (best && verdict === "near_duplicate") {
-          nearDuplicates.push({ content: c.content, matches_id: best.item.id, matches: best.item.content, similarity: Number(best.sim.toFixed(4)) });
-          return;
-        }
-        if (best && verdict === "similar") {
-          if (!auto) status = "proposed";
-          similarTo = best.item.id;
-          similarity = Number(best.sim.toFixed(4));
-        }
-      }
-      const id = newId(); const type = c.type ?? "note";
-      this.sql.exec(
-        `INSERT INTO memories(id, content, type, status, supersedes, source, content_hash, batch_id, source_date, confirmed_at, created_at, updated_at, similar_to, embedding, embedded_hash)
-         VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
-        id, c.content, type, status, c.source ?? input.source ?? null, c.hash, batchId, c.source_date ?? null, t, t, similarTo,
-        vecs ? new Float32Array(vecs[i]).buffer : null, vecs ? c.hash : null);
-      if (similarTo) review.push({ id, similar_to: similarTo, similarity });
-      this.labelArea(id, { areas, run: batchId });
-      queueTag(this.sql, id, c.hash);
-      this.queueMerge(id);
-      inserted.push({ id, type, status, content: c.content });
-      // Later items in the same batch are compared against this one too.
-      if (unit) pool.push({ id, content: c.content, vec: unit });
-    });
-
-    // In auto mode a similar item is flagged as a possible conflict only if Clef finds a contradiction (without Clef, all stay flagged).
-    if (auto && review.length) {
-      const text = (id: string) => (this.sql.exec(`SELECT content FROM memories WHERE id = ?`, id).toArray()[0]?.content as string) ?? "";
-      const conflict = await this.judgeConflicts(review.map((r) => ({ a: text(r.similar_to), b: text(r.id) })));
-      if (conflict) for (let i = review.length - 1; i >= 0; i--) {
-        if (conflict[i] >= CLEF_MIN_CONFLICT) continue;
-        this.sql.exec(`UPDATE memories SET similar_to = NULL WHERE id = ?`, review[i].id);
-        review.splice(i, 1);
-      }
-    }
-    if (inserted.length) {
-      this.sql.exec(`INSERT INTO batches(id, source, added, created_at) VALUES (?, ?, ?, ?)`, batchId, input.source ?? null, inserted.length, t);
-      this.promoteAreas(batchId);
-    }
-    this.audit("bulk_remember", null, actor, {
-      batch_id: batchId, added: inserted.length, needs_review: auto ? 0 : review.length, possible_conflicts: auto ? review.length : 0, near_duplicates: nearDuplicates.length,
-      duplicates, excluded, secrets, invalid,
-    });
-    const idx = await this.indexNow(inserted.map((m) => m.id));
-    await this.scheduleAlarm();
+  private importDeps(): ImportDeps {
     return {
-      ok: true, batch_id: inserted.length ? batchId : null, total: items.length,
-      added: inserted.length, active: auto ? inserted.length : inserted.length - review.length,
-      needs_review: auto ? 0 : review.length, possible_conflicts: auto ? review.length : 0, duplicates, near_duplicates: nearDuplicates.length, excluded, secrets_skipped: secrets, invalid,
-      ...(vecs ? {} : { dedupe_warning: "embeddings unavailable; only exact duplicates were detected" }),
-      [auto ? "conflicts" : "review"]: review.slice(0, 100), near_duplicate_items: nearDuplicates.slice(0, 100),
-      ...idx,
+      sql: this.sql,
+      approvalMode: () => this.approvalMode(),
+      get: (id) => this.get(id),
+      findByHash: (h) => this.findByHash(h),
+      isExcluded: (h) => this.isExcluded(h),
+      embed: (texts) => this.embed(texts),
+      areaDefs: () => this.areaDefs(),
+      labelArea: (id, opts) => this.labelArea(id, opts),
+      queueMerge: (id) => this.queueMerge(id),
+      promoteAreas: (run) => this.promoteAreas(run),
+      judgeConflicts: (pairs) => this.judgeConflicts(pairs),
+      automaticMerges: () => this.automaticMerges(),
+      audit: (a, id, actor, details) => this.audit(a, id, actor, details),
+      indexNow: (ids) => this.indexNow(ids),
+      scheduleAlarm: () => this.scheduleAlarm(),
     };
   }
 
-  /**
-   * Remove a batch's memories, and what automatic merging wrote from them. Memories that an approved item from the
-   * batch replaced, or that were merged with one, become active again, unless something else has replaced them since.
-   */
+  async bulkRemember(input: { items?: unknown[]; text?: string; source?: string; actor?: string }) {
+    return bulkRememberVault(this.importDeps(), input);
+  }
+
   async undoBatch(batchId: string, actor = "ui") {
-    const rows = this.sql.exec(`SELECT id, status, supersedes FROM memories WHERE batch_id = ?`, batchId).toArray();
-    const removed = new Set(rows.map((r) => r.id as string));
-    const replaced = new Set(rows.filter((r) => r.status === "active" && r.supersedes).map((r) => r.supersedes as string));
-    // A memory written by merging one of them holds its text, so it goes too (and so on). What a removed memory
-    // was merged with comes back.
-    const merges = this.automaticMerges();
-    for (let grew = true; grew; ) {
-      grew = false;
-      for (const m of merges)
-        if (!m.kept && !removed.has(m.into) && m.from.some((f) => removed.has(f))) { removed.add(m.into); grew = true; }
-    }
-    for (const m of merges) if (removed.has(m.into)) m.from.forEach((f) => replaced.add(f));
-    const ids = [...removed];
-    for (const id of ids) { this.sql.exec(`DELETE FROM memories WHERE id = ?`, id); clearMemoryTags(this.sql, id); }
-    const t = now();
-    const restored: string[] = [];
-    for (const id of replaced) {
-      const stillReplaced = this.sql.exec(`SELECT 1 FROM memories WHERE supersedes = ? AND status IN ('active','superseded') LIMIT 1`, id).toArray().length > 0 ||
-        merges.some((m) => !removed.has(m.into) && m.from.includes(id) && this.get(m.into));
-      if (stillReplaced || this.get(id)?.status !== "superseded") continue;
-      this.sql.exec(`UPDATE memories SET status = 'active', updated_at = ? WHERE id = ?`, t, id);
-      restored.push(id);
-    }
-    this.sql.exec(`UPDATE batches SET undone_at = ? WHERE id = ?`, t, batchId);
-    this.audit("undo_batch", null, actor, { batch_id: batchId, removed: ids.length, restored });
-    await this.indexNow([...ids, ...restored]);
-    return { ok: true, removed: ids.length, restored: restored.length };
+    return undoBatchVault(this.importDeps(), batchId, actor);
   }
 
   async listBatches() {
-    return this.sql.exec(`SELECT b.*, (SELECT COUNT(*) FROM memories m WHERE m.batch_id = b.id) AS remaining FROM batches b ORDER BY created_at DESC LIMIT 100`).toArray();
+    return listBatchesVault(this.sql);
   }
 
   // ---------- reads ----------
@@ -551,20 +438,20 @@ export class MemoryVault extends DurableObject<Env> {
       if (tag) { where.push(`id IN (SELECT memory_id FROM memory_tags WHERE tag = ?)`); args.push(tag); }
       else where.push("1 = 0");
     }
-    if (filters.conflicts) where.push(`status = 'active' AND similar_to IS NOT NULL AND EXISTS (SELECT 1 FROM memories s WHERE s.id = memories.similar_to AND s.status = 'active')`);
-    if (filters.flagged) where.push(`status IN ('active','proposed') AND harmful_count > 0 AND harmful_count * 4 > helpful_count`);
+    if (filters.conflicts) where.push(CONFLICTS_SQL);
+    if (filters.flagged) where.push(FLAGGED_SQL);
     if (filters.stale) {
       const days = this.projectStaleDays();
       if (days <= 0) where.push("1 = 0");
       else {
-        where.push(`type = 'project' AND status = 'active' AND evergreen = 0 AND updated_at < ?`);
+        where.push(STALE_PROJECT_SQL);
         args.push(new Date(Date.now() - days * 86_400_000).toISOString());
       }
     }
     const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const total = this.sql.exec(`SELECT COUNT(*) AS n FROM memories ${w}`, ...args).one().n as number;
     const rows = this.sql.exec(`SELECT ${COLS} FROM memories ${w} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
-      ...args, Math.min(limit, 500), Math.max(offset, 0)).toArray().map((r) => this.hydrate(r)!);
+      ...args, Math.max(1, Math.min(limit, 500)), Math.max(offset, 0)).toArray().map((r) => hydrateMemory(r)!);
     return { total, limit, offset, memories: rows };
   }
 
@@ -587,7 +474,7 @@ export class MemoryVault extends DurableObject<Env> {
     const after: Memory[] = [];
     let nextId = start.id;
     while (after.length < 25) {
-      const next = this.sql.exec(`SELECT ${COLS} FROM memories WHERE supersedes = ? ORDER BY created_at DESC LIMIT 1`, nextId).toArray()[0] as unknown as Memory | undefined;
+      const next = hydrateMemory(this.sql.exec(`SELECT ${COLS} FROM memories WHERE supersedes = ? ORDER BY created_at DESC LIMIT 1`, nextId).toArray()[0]);
       if (!next || seen.has(next.id)) break;
       seen.add(next.id);
       after.push(next);
@@ -784,7 +671,7 @@ export class MemoryVault extends DurableObject<Env> {
     else if (input.query && input.query.trim().length >= 3) {
       const q = input.query.trim();
       total = this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE ${PHRASE_MATCH}`, q).one().n as number;
-      targets = this.sql.exec(`SELECT ${COLS} FROM memories WHERE ${PHRASE_MATCH} ORDER BY created_at, id LIMIT ?`, q, FORGET_PAGE).toArray() as unknown as Memory[];
+      targets = this.sql.exec(`SELECT ${COLS} FROM memories WHERE ${PHRASE_MATCH} ORDER BY created_at, id LIMIT ?`, q, FORGET_PAGE).toArray().map((r) => hydrateMemory(r)!);
     } else return { ok: false, error: "provide id, or a query of at least 3 characters" };
     const remaining = total - targets.length;
     if (input.dry_run) return {
@@ -794,11 +681,15 @@ export class MemoryVault extends DurableObject<Env> {
     const t = now();
     for (const m of targets) {
       this.sql.exec(`DELETE FROM memories WHERE id = ?`, m.id);
+      this.sql.exec(`DELETE FROM staged_candidates WHERE content_hash = ?`, m.content_hash);
       clearMemoryTags(this.sql, m.id);
       this.markAreaSummaryDirty(m.area);
       this.sql.exec(`INSERT INTO exclusions(id, pattern_hash, description, created_at) VALUES (?, ?, ?, ?)`,
         newId("excl"), m.content_hash, `forgotten ${m.type} (${input.id ? "by id" : "by phrase"})`, t);
       this.audit("forget", m.id, actor); // content-free on purpose
+    }
+    if (!input.id && input.query) {
+      this.sql.exec(`DELETE FROM staged_candidates WHERE ${PHRASE_MATCH}`, input.query.trim());
     }
     await this.indexNow(targets.map((m) => m.id));
     return { ok: true, forgotten: targets.length, remaining, ids: targets.map((m) => m.id) };
@@ -828,7 +719,7 @@ export class MemoryVault extends DurableObject<Env> {
     const version = cur.version + 1; const t = now();
     this.sql.exec(`UPDATE operating_guide SET content = ?, version = ?, updated_at = ? WHERE id = 1`, content, version, t);
     // Saving from the dashboard, where a newer default is pointed out, counts as having seen the current default.
-    if (actor === "ui") this.sql.exec(`INSERT INTO settings(key, value) VALUES ('guide_default_seen', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, defaultHash);
+    if (actor === "ui") setSetting(this.sql, "guide_default_seen", defaultHash);
     this.sql.exec(`INSERT INTO guide_history(version, content, updated_at, actor) VALUES (?, ?, ?, ?)`, version, content, t, actor);
     this.audit("update_guide", null, actor, { version });
     return { ok: true, version };
@@ -859,17 +750,17 @@ export class MemoryVault extends DurableObject<Env> {
   async setProjectStaleDays(days: unknown, actor = "ui") {
     const n = parseRetentionDays(days);
     if (n === null) return { ok: false, error: "project_stale_days must be a whole number of days from 0 to 3650 (0 = disabled)" };
-    this.sql.exec(`INSERT INTO settings(key, value) VALUES ('project_stale_days', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, String(n));
+    setSetting(this.sql, "project_stale_days", String(n));
     this.audit("set_stale_days", null, actor, { project_stale_days: n });
     return { ok: true, project_stale_days: n };
   }
   async getSettings() {
     const counts = Object.fromEntries(this.sql.exec(`SELECT status, COUNT(*) AS n FROM memories GROUP BY status`).toArray().map((r) => [r.status, r.n]));
-    const conflicts = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE status = 'active' AND similar_to IS NOT NULL AND EXISTS (SELECT 1 FROM memories s WHERE s.id = memories.similar_to AND s.status = 'active')`).one().n);
-    const flagged = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE status IN ('active','proposed') AND harmful_count > 0 AND harmful_count * 4 > helpful_count`).one().n);
+    const conflicts = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE ${CONFLICTS_SQL}`).one().n);
+    const flagged = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM memories WHERE ${FLAGGED_SQL}`).one().n);
     const staleDays = this.projectStaleDays();
     const stale_projects = staleDays <= 0 ? 0 : Number(this.sql.exec(
-      `SELECT COUNT(*) AS n FROM memories WHERE type = 'project' AND status = 'active' AND evergreen = 0 AND updated_at < ?`,
+      `SELECT COUNT(*) AS n FROM memories WHERE ${STALE_PROJECT_SQL}`,
       new Date(Date.now() - staleDays * 86_400_000).toISOString(),
     ).one().n);
     const last = this.sql.exec(`SELECT value FROM settings WHERE key = 'last_cleanup'`).toArray()[0];
@@ -900,7 +791,7 @@ export class MemoryVault extends DurableObject<Env> {
       changed[k] = n;
     }
     for (const [k, v] of Object.entries(changed))
-      this.sql.exec(`INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, `retention_${k}`, String(v));
+      setSetting(this.sql, `retention_${k}`, String(v));
     if (Object.keys(changed).length) this.audit("set_retention", null, actor, changed);
     return { ok: true, retention: this.retention() };
   }
@@ -942,13 +833,13 @@ export class MemoryVault extends DurableObject<Env> {
     this.queueIndex(superseded); // rejected rows already have no vectors
     await this.syncIndex(superseded);
     const result = { at: t, superseded: superseded.length, rejected: rejected.length, audit, sessions, staged };
-    this.sql.exec(`INSERT INTO settings(key, value) VALUES ('last_cleanup', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, JSON.stringify(result));
+    setSetting(this.sql, "last_cleanup", JSON.stringify(result));
     if (superseded.length || rejected.length || audit || sessions || staged) this.audit("cleanup", null, actor, result);
     return { ok: true, ...result };
   }
   async setApprovalMode(mode: string, actor = "ui") {
     if (mode !== "review" && mode !== "auto") return { ok: false, error: "mode must be review or auto" };
-    this.sql.exec(`INSERT INTO settings(key, value) VALUES ('approval_mode', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mode);
+    setSetting(this.sql, "approval_mode", mode);
     this.audit("set_approval_mode", null, actor, { mode });
     return { ok: true, approval_mode: mode };
   }
@@ -1032,102 +923,24 @@ export class MemoryVault extends DurableObject<Env> {
     return getIndexStatus(this.sql);
   }
 
-  /** Operational health & background queue summary, for /api/health and external monitors. */
-  async healthStatus() {
-    const s = await this.getSettings();
-    const area_jobs = countJobs(this.sql, "area");
-    const merge_jobs = countJobs(this.sql, "merge");
-    const tag_jobs = countJobs(this.sql, "tag");
-    const session_digest_jobs = countJobs(this.sql, "session_digest");
-    const dirty_summaries = Number(this.sql.exec(
-      `SELECT COUNT(*) AS n FROM areas a WHERE a.summary_dirty = 1 AND (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?`,
-      AREA_SUMMARY_MIN_MEMORIES,
-    ).one().n);
-    const ok = s.index.failing === 0;
+  private diagnosticsDeps(): DiagnosticsDeps {
     return {
-      ok,
-      counts: s.counts,
-      conflicts: s.conflicts,
-      flagged: s.flagged,
-      stale_projects: s.stale_projects,
-      index: s.index,
-      queues: { area_jobs, merge_jobs, tag_jobs, session_digest_jobs, dirty_summaries },
-      last_cleanup: s.last_cleanup,
+      sql: this.sql,
+      getSettings: () => this.getSettings(),
+      queueIndex: (ids, reembed) => this.queueIndex(ids, reembed),
+      audit: (a, id, actor, details) => this.audit(a, id, actor, details),
+      scheduleAlarm: () => this.scheduleAlarm(),
     };
   }
 
+  /** Operational health & background queue summary, for /api/health and external monitors. */
+  async healthStatus() { return getHealthStatus(this.diagnosticsDeps()); }
+
   /** Deep vault diagnostics for /api/doctor: background queues, embedding drift, stale summaries, and content debt. */
-  async doctor() {
-    const s = await this.getSettings();
-    const area_jobs = jobStats(this.sql, "area", AREA_JOB_MAX_ATTEMPTS);
-    const merge_jobs = jobStats(this.sql, "merge", MERGE_JOB_MAX_ATTEMPTS);
-    const tag_jobs = jobStats(this.sql, "tag", TAG_JOB_MAX_ATTEMPTS);
-    const session_digest_jobs = jobStats(this.sql, "session_digest", SESSION_DIGEST_MAX_ATTEMPTS);
-    const embedding_drift = Number(this.sql.exec(
-      `SELECT COUNT(*) AS n FROM memories WHERE status IN ('active','proposed') AND (embedding IS NULL OR embedded_hash IS NULL OR embedded_hash != content_hash)`,
-    ).one().n);
-    const dirty_summaries = Number(this.sql.exec(
-      `SELECT COUNT(*) AS n FROM areas a WHERE (a.summary_dirty = 1 OR a.summary IS NULL) AND (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?`,
-      AREA_SUMMARY_MIN_MEMORIES,
-    ).one().n);
-    const staged = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM staged_candidates`).one().n);
-    const sessions_pending = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM sessions WHERE status = 'pending'`).one().n);
-    const ok = s.index.failing === 0 && area_jobs.stuck === 0 && merge_jobs.stuck === 0 && tag_jobs.stuck === 0
-      && session_digest_jobs.stuck === 0 && embedding_drift === 0;
-    return {
-      ok,
-      checked_at: now(),
-      index: s.index,
-      area_jobs,
-      merge_jobs,
-      tag_jobs,
-      session_digest_jobs,
-      embedding_drift,
-      dirty_summaries,
-      sessions_pending,
-      staged,
-      content_debt: {
-        proposed: Number(s.counts.proposed ?? 0),
-        conflicts: s.conflicts,
-        flagged: s.flagged,
-        stale_projects: s.stale_projects,
-      },
-    };
-  }
+  async doctor() { return doctorVault(this.diagnosticsDeps()); }
 
   /** Safe one-click repairs for /api/doctor/repair. */
   async repairDoctor(action: "retry_jobs" | "reembed_missing" | "refresh_summaries", actor = "ui") {
-    if (action === "retry_jobs") {
-      const idx = resetFailingJobs(this.sql, "index");
-      const area = resetFailingJobs(this.sql, "area");
-      const merge = resetFailingJobs(this.sql, "merge");
-      const tag = resetFailingJobs(this.sql, "tag");
-      const session_digest = resetFailingJobs(this.sql, "session_digest");
-      this.audit("doctor_repair", null, actor, { action, reset: { index: idx, area, merge, tag, session_digest } });
-      await this.scheduleAlarm();
-      return { ok: true, action, reset: { index: idx, area, merge, tag, session_digest } };
-    }
-    if (action === "reembed_missing") {
-      const ids = this.sql.exec(
-        `SELECT id FROM memories WHERE status IN ('active','proposed') AND (embedding IS NULL OR embedded_hash IS NULL OR embedded_hash != content_hash)`,
-      ).toArray().map((r) => r.id as string);
-      this.queueIndex(ids, true);
-      this.audit("doctor_repair", null, actor, { action, queued: ids.length });
-      await this.scheduleAlarm();
-      return { ok: true, action, queued: ids.length };
-    }
-    if (action === "refresh_summaries") {
-      const eligible = this.sql.exec(
-        `SELECT name FROM areas a WHERE (SELECT COUNT(*) FROM memories m WHERE m.area = a.name AND m.status IN ('active','proposed')) >= ?`,
-        AREA_SUMMARY_MIN_MEMORIES,
-      ).toArray().map((r) => r.name as string);
-      for (const name of eligible) this.sql.exec(`UPDATE areas SET summary_dirty = 1 WHERE name = ?`, name);
-      this.audit("doctor_repair", null, actor, { action, marked: eligible.length });
-      await this.scheduleAlarm();
-      return { ok: true, action, marked: eligible.length };
-    }
-    return { ok: false, error: "action must be retry_jobs, reembed_missing, or refresh_summaries" };
+    return repairDoctorVault(this.diagnosticsDeps(), action, actor);
   }
 }
-
-export { isMemoryStatus };

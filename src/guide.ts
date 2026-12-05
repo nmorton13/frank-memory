@@ -3,7 +3,7 @@ import { fillOwner } from "./helpers";
 // Default Operating Guide, seeded as version 1 the first time the vault initializes.
 // Owner placeholders ({owner}, {Owner's}, …) are filled from OWNER_NAME by defaultGuide().
 // Modeled on Notion's agent setup guide (developers.notion.com/prompts/setup), adapted to frank-memory.
-export const DEFAULT_GUIDE_TEMPLATE = `# Frank Memory: Agent Operating Guide
+const DEFAULT_GUIDE_TEMPLATE = `# Frank Memory: Agent Operating Guide
 
 frank-memory is {owner's} self-hosted, durable memory vault, shared across every agent they choose (ChatGPT, Claude, Cursor, coding agents, and others). You do the thinking; the vault keeps state. Read from it, write durable knowledge back to it, and the next agent can pick up where you left off. {Owner} owns this vault and can inspect, edit, approve, export, or delete anything in it from the web UI.
 

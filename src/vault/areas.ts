@@ -7,7 +7,7 @@ import {
   pickArea, resolveArea, SUMMARY_MODEL, withTimeout,
 } from "../helpers";
 import { deleteJob, enqueueHashJob, failJob, hasJob } from "./jobs";
-import { AREA_JOB_BATCH, AREA_JOB_MAX_ATTEMPTS, Memory, now } from "./types";
+import { AREA_JOB_BATCH, AREA_JOB_MAX_ATTEMPTS, Memory, now, setSetting } from "./types";
 
 export interface AreaDeps {
   sql: SqlStorage;
@@ -67,8 +67,7 @@ export function blockedAreas(sql: SqlStorage): string[] {
 }
 
 function setBlockedAreas(sql: SqlStorage, names: string[]) {
-  sql.exec(`INSERT INTO settings(key, value) VALUES ('blocked_areas', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    JSON.stringify([...new Set(names)].sort()));
+  setSetting(sql, "blocked_areas", JSON.stringify([...new Set(names)].sort()));
 }
 
 export function labelArea(

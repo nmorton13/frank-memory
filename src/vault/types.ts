@@ -1,4 +1,4 @@
-import type { MemoryStatus, MemoryType } from "../helpers";
+import { parseStoredTags, type MemoryStatus, type MemoryType } from "../helpers";
 
 export const EMBED_MODEL = "@cf/baai/bge-base-en-v1.5";
 export const EMBED_DIMS = 768;
@@ -73,3 +73,12 @@ export type MergeRow = {
 
 export const now = () => new Date().toISOString();
 export const newId = (p = "mem") => `${p}_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+
+export function hydrateMemory(r: Record<string, unknown> | undefined): Memory | null {
+  if (!r) return null;
+  return { ...(r as unknown as Memory), tags: parseStoredTags(r.tags) };
+}
+
+export function setSetting(sql: SqlStorage, key: string, value: string) {
+  sql.exec(`INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value);
+}

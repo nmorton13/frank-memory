@@ -44,6 +44,7 @@ if [[ -z "$TRANSCRIPT" || ! -f "$TRANSCRIPT" ]]; then
   exit 0
 fi
 
+umask 077
 TMP=$(mktemp)
 # Keep recent user/assistant turns; strip tool-result bulk / huge blobs; cap ~12–16KB.
 python3 - "$TRANSCRIPT" "$MAX_CHARS" >"$TMP" <<'PY' 2>/dev/null || exit 0

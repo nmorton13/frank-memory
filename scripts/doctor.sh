@@ -45,22 +45,26 @@ base="${FM_URL%/}"
 echo ""
 echo "Live checks ($base)"
 
-code=$(curl -sS -o /tmp/fm-doctor-health.json -w '%{http_code}' "$base/health" || echo 000)
-if [[ "$code" == "200" ]] && grep -q '"ok":true' /tmp/fm-doctor-health.json; then
+umask 077
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+code=$(curl -sS -o "$tmp/health.json" -w '%{http_code}' "$base/health" || echo 000)
+if [[ "$code" == "200" ]] && grep -q '"ok":true' "$tmp/health.json"; then
   pass "GET /health -> 200 ok"
 else
   err "GET /health -> HTTP $code (expected 200 {\"ok\":true})"
 fi
 
-code=$(curl -sS -o /tmp/fm-doctor-connect.md -w '%{http_code}' "$base/connect" || echo 000)
-if [[ "$code" == "200" ]] && grep -q "Connect to frank-memory" /tmp/fm-doctor-connect.md; then
+code=$(curl -sS -o "$tmp/connect.md" -w '%{http_code}' "$base/connect" || echo 000)
+if [[ "$code" == "200" ]] && grep -q "Connect to frank-memory" "$tmp/connect.md"; then
   pass "GET /connect -> 200 markdown (Access bypass active)"
 else
   err "GET /connect -> HTTP $code (check Access bypass rule for /connect)"
 fi
 
-code=$(curl -sS -o /tmp/fm-doctor-wellknown.json -w '%{http_code}' "$base/.well-known/oauth-protected-resource/mcp" || echo 000)
-if [[ "$code" == "200" ]] && grep -q "$base/mcp" /tmp/fm-doctor-wellknown.json; then
+code=$(curl -sS -o "$tmp/wellknown.json" -w '%{http_code}' "$base/.well-known/oauth-protected-resource/mcp" || echo 000)
+if [[ "$code" == "200" ]] && grep -Fq "$base/mcp" "$tmp/wellknown.json"; then
   pass "GET /.well-known/oauth-protected-resource/mcp -> 200 with resource $base/mcp"
 else
   err "GET /.well-known/oauth-protected-resource/mcp -> HTTP $code (check Access bypass and PUBLIC_URL)"
@@ -83,9 +87,9 @@ fi
 
 if [[ -n "${CF_ACCESS_CLIENT_ID:-}" && -n "${CF_ACCESS_CLIENT_SECRET:-}" ]]; then
   code=$(printf 'CF-Access-Client-Id: %s\nCF-Access-Client-Secret: %s\n' "$CF_ACCESS_CLIENT_ID" "$CF_ACCESS_CLIENT_SECRET" | \
-    curl -sS -o /tmp/fm-doctor-api-health.json -w '%{http_code}' "$base/api/health" -H @- || echo 000)
+    curl -sS -o "$tmp/api-health.json" -w '%{http_code}' "$base/api/health" -H @- || echo 000)
   if [[ "$code" == "200" ]]; then
-    pass "GET /api/health -> 200: $(cat /tmp/fm-doctor-api-health.json)"
+    pass "GET /api/health -> 200: $(cat "$tmp/api-health.json")"
   else
     err "GET /api/health -> HTTP $code (check ACCESS_SERVICE_TOKENS and Access Service Auth policy)"
   fi
@@ -93,5 +97,4 @@ else
   warn "Skipping /api/health (set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET to check backlog/queues)"
 fi
 
-rm -f /tmp/fm-doctor-health.json /tmp/fm-doctor-connect.md /tmp/fm-doctor-wellknown.json /tmp/fm-doctor-api-health.json
 exit "$fail"
