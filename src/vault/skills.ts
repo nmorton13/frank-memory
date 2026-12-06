@@ -22,6 +22,14 @@ export interface Skill {
   existing_active?: { id: string; name: string; description: string; content: string; updated_at: string } | null;
 }
 
+export interface ActiveSkillSummary {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  updated_at: string;
+}
+
 export interface SkillDeps {
   sql: SqlStorage;
   audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => void;
@@ -90,14 +98,25 @@ export function listActiveSkills(sql: SqlStorage): Skill[] {
     .toArray().map((r) => hydrateSkill(r)!);
 }
 
+export function listActiveSkillSummaries(sql: SqlStorage): ActiveSkillSummary[] {
+  return sql.exec(`SELECT id, slug, name, description, updated_at FROM skills WHERE status = 'active' AND enabled = 1 ORDER BY slug ASC`)
+    .toArray().map((r) => ({
+      id: r.id as string,
+      slug: r.slug as string,
+      name: r.name as string,
+      description: r.description as string,
+      updated_at: r.updated_at as string,
+    }));
+}
+
 export function getSkillById(sql: SqlStorage, id: string): Skill | null {
   return hydrateSkill(sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE id = ?`, id).toArray()[0]);
 }
 
-export function getActiveSkillByQuery(sql: SqlStorage, query: string): { skill: Skill | null; suggestions: Skill[] } {
-  const active = listActiveSkills(sql);
-  const { exact, suggestions } = findSkillMatch(active, query);
-  return { skill: exact ?? null, suggestions };
+export function getActiveSkillByQuery(sql: SqlStorage, query: string): { skill: Skill | null; suggestions: ActiveSkillSummary[] } {
+  const summaries = listActiveSkillSummaries(sql);
+  const { exact, suggestions } = findSkillMatch(summaries, query);
+  return { skill: exact ? getSkillById(sql, exact.id) : null, suggestions };
 }
 
 export function createSkill(

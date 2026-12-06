@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { findSkillMatch, normalizeSkillSlug, normalizeSkillSourceUrl, parseSkillMarkdown } from "../src/helpers";
+import { fetchSkillUrl, findSkillMatch, MAX_SKILL_FETCH_BYTES, normalizeSkillSlug, normalizeSkillSourceUrl, parseSkillMarkdown } from "../src/helpers";
 import { createVault } from "./support/vault-harness";
 import { createWorker } from "./support/worker-harness";
 
@@ -349,5 +349,254 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
     const all = await w.h.vault.listSkills();
     expect(all.map((s) => s.slug).sort()).toEqual(["my-reframe", "reframe"]);
     expect(all.find((s) => s.id === other.skill.id)?.content).toBe("Other body");
+  });
+
+  it("validates skills API request bodies with 400 errors naming the bad field", async () => {
+    const w = createWorker();
+    const created = await (await w.api("/skills", "POST", {
+      slug: "valid-skill", description: "Good skill", content: "Body",
+    })).json() as any;
+    const prop = await w.h.vault.proposeSkill({
+      slug: "prop-skill", description: "Pending", content: "Body",
+    }, "mcp:Pi");
+    if (!prop.ok) throw new Error("expected proposal");
+
+    // POST /skills: bad string field, non-boolean enabled, non-http(s) source_url
+    const badName = await w.api("/skills", "POST", { name: 123, description: "d", content: "c" });
+    expect(badName.status).toBe(400);
+    expect((await badName.json() as any).error).toContain("name");
+
+    const badEnabledCreate = await w.api("/skills", "POST", { slug: "s1", description: "d", content: "c", enabled: "false" });
+    expect(badEnabledCreate.status).toBe(400);
+    expect((await badEnabledCreate.json() as any).error).toContain("enabled");
+
+    const badSourceUrl = await w.api("/skills", "POST", { slug: "s2", description: "d", content: "c", source_url: "javascript:alert(1)" });
+    expect(badSourceUrl.status).toBe(400);
+    expect((await badSourceUrl.json() as any).error).toContain("source_url");
+
+    // PATCH /skills/:id: bad enabled string, bad name type, bad source_url scheme
+    const badEnabledPatch = await w.api(`/skills/${created.skill.id}`, "PATCH", { enabled: "false" });
+    expect(badEnabledPatch.status).toBe(400);
+    expect((await badEnabledPatch.json() as any).error).toContain("enabled");
+
+    const badPatchName = await w.api(`/skills/${created.skill.id}`, "PATCH", { name: 999 });
+    expect(badPatchName.status).toBe(400);
+    expect((await badPatchName.json() as any).error).toContain("name");
+
+    const badPatchUrl = await w.api(`/skills/${created.skill.id}`, "PATCH", { source_url: "ftp://example.com/SKILL.md" });
+    expect(badPatchUrl.status).toBe(400);
+    expect((await badPatchUrl.json() as any).error).toContain("source_url");
+
+    // POST /skills/:id/approve: bad description type
+    const badApprove = await w.api(`/skills/${prop.skill.id}/approve`, "POST", { description: 42 });
+    expect(badApprove.status).toBe(400);
+    expect((await badApprove.json() as any).error).toContain("description");
+
+    // POST /skills/import-url: bad url, save, and id types
+    const badUrl = await w.api("/skills/import-url", "POST", { url: 123 });
+    expect(badUrl.status).toBe(400);
+    expect((await badUrl.json() as any).error).toContain("url");
+
+    const badSave = await w.api("/skills/import-url", "POST", { url: "https://example.com/SKILL.md", save: "true" });
+    expect(badSave.status).toBe(400);
+    expect((await badSave.json() as any).error).toContain("save");
+
+    const badId = await w.api("/skills/import-url", "POST", { url: "https://example.com/SKILL.md", save: true, id: 123 });
+    expect(badId.status).toBe(400);
+    expect((await badId.json() as any).error).toContain("id");
+  });
+
+  it("refuses restore into a vault with skills using a message that covers skills", async () => {
+    const src = createVault();
+    const bak = await src.vault.backup();
+
+    const dst = createVault();
+    await dst.vault.createSkill({ slug: "only-skill", description: "Desc", content: "Body" });
+    const res = await dst.vault.restore(bak);
+    expect(res).toMatchObject({ ok: false, not_empty: true });
+    expect((res as any).error).toContain("memories or skills");
+  });
+
+  it("purges expired rejected skills during cleanup while keeping active, proposed, and recent rejected ones", async () => {
+    const h = createVault();
+    const active = await h.vault.createSkill({ slug: "keep-active", description: "Active", content: "Body" });
+    const proposed = await h.vault.proposeSkill({ slug: "keep-proposed", description: "Proposed", content: "Body" }, "mcp:Pi");
+    const recentProp = await h.vault.proposeSkill({ slug: "recent-rejected", description: "Recent", content: "Body" }, "mcp:Pi");
+    const oldProp = await h.vault.proposeSkill({ slug: "old-rejected", description: "Old", content: "Body" }, "mcp:Pi");
+    if (!active.ok || !proposed.ok || !recentProp.ok || !oldProp.ok) throw new Error("setup failed");
+
+    await h.vault.rejectSkill(recentProp.skill.id);
+    await h.vault.rejectSkill(oldProp.skill.id);
+
+    const oldDate = new Date(Date.now() - 45 * 86_400_000).toISOString();
+    h.db.prepare(`UPDATE skills SET updated_at = ? WHERE id = ?`).run(oldDate, oldProp.skill.id);
+
+    // When rejected_days = 0, old rejected skills are kept forever
+    await h.vault.setRetention({ rejected_days: 0 });
+    const kept = await h.vault.cleanup("test");
+    expect(kept.rejected_skills).toBe(0);
+    expect((await h.vault.listSkills()).map((s) => s.slug)).toContain("old-rejected");
+
+    // When rejected_days = 30, only the old rejected skill is purged and logged in audit
+    await h.vault.setRetention({ rejected_days: 30 });
+    const purged = await h.vault.cleanup("test");
+    expect(purged.rejected_skills).toBe(1);
+    const remaining = (await h.vault.listSkills()).map((s) => s.slug).sort();
+    expect(remaining).toEqual(["keep-active", "keep-proposed", "recent-rejected"]);
+
+    const auditEntries = await h.vault.recentAudit(10);
+    const cleanupEntry = auditEntries.find((a: any) => a.action === "cleanup");
+    expect(cleanupEntry).toBeTruthy();
+    expect(JSON.parse(cleanupEntry!.details as string).rejected_skills).toBe(1);
+  });
+
+  it("enforces redirect safety, redirect cap, and streaming size limits in fetchSkillUrl", async () => {
+    // 1. Early rejection via Content-Length without consuming stream
+    let streamRead = false;
+    let clCancelled = false;
+    const clBody = new ReadableStream({
+      pull(ctrl) {
+        streamRead = true;
+        ctrl.enqueue(new Uint8Array(10));
+        ctrl.close();
+      },
+      cancel() {
+        clCancelled = true;
+      },
+    }, { highWaterMark: 0 });
+    const clRes = await fetchSkillUrl("https://example.com/big.md", {
+      fetchImpl: async () => new Response(clBody, { status: 200, headers: { "content-length": String(MAX_SKILL_FETCH_BYTES + 1) } }),
+    });
+    expect(clRes.ok).toBe(false);
+    if (!clRes.ok) {
+      expect(clRes.status).toBe(400);
+      expect(clRes.error).toContain(`File exceeds ${MAX_SKILL_FETCH_BYTES} bytes`);
+    }
+    expect(streamRead).toBe(false);
+    expect(clCancelled).toBe(true);
+
+    // 2. Streaming rejection when Content-Length is omitted; stops and cancels once limit is exceeded
+    let chunksPulled = 0;
+    let cancelled = false;
+    const chunk = new Uint8Array(50_000).fill(97); // 'a'
+    const bigStream = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        chunksPulled++;
+        ctrl.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const streamRes = await fetchSkillUrl("https://example.com/stream.md", {
+      fetchImpl: async () => new Response(bigStream, { status: 200 }),
+    });
+    expect(streamRes.ok).toBe(false);
+    if (!streamRes.ok) {
+      expect(streamRes.status).toBe(400);
+      expect(streamRes.error).toContain(`File exceeds ${MAX_SKILL_FETCH_BYTES} bytes`);
+    }
+    expect(cancelled).toBe(true);
+    expect(chunksPulled).toBeLessThanOrEqual(4); // 3 * 50KB > 128KB stops immediately
+
+    // 3. Follows a valid redirect (including relative Location)
+    const seenUrls: string[] = [];
+    const okRedirect = await fetchSkillUrl("https://example.com/old/SKILL.md", {
+      fetchImpl: async (input, init) => {
+        expect(init?.redirect).toBe("manual");
+        const u = String(input);
+        seenUrls.push(u);
+        if (u === "https://example.com/old/SKILL.md") {
+          return new Response(null, { status: 302, headers: { location: "/new/SKILL.md" } });
+        }
+        return new Response("# Redirected Skill\n\nWorked.", { status: 200 });
+      },
+    });
+    expect(okRedirect).toEqual({ ok: true, text: "# Redirected Skill\n\nWorked." });
+    expect(seenUrls).toEqual(["https://example.com/old/SKILL.md", "https://example.com/new/SKILL.md"]);
+
+    // 4. Rejects a redirect to a private host
+    const privateRedirect = await fetchSkillUrl("https://example.com/a.md", {
+      fetchImpl: async () => new Response(null, { status: 302, headers: { location: "https://127.0.0.1/secret" } }),
+    });
+    expect(privateRedirect.ok).toBe(false);
+    if (!privateRedirect.ok) {
+      expect(privateRedirect.status).toBe(400);
+      expect(privateRedirect.error).toContain("private or local");
+    }
+
+    // 5. Rejects too many redirects (> 3 hops)
+    let hops = 0;
+    const loopRedirect = await fetchSkillUrl("https://example.com/0.md", {
+      fetchImpl: async () => {
+        hops++;
+        return new Response(null, { status: 302, headers: { location: `https://example.com/${hops}.md` } });
+      },
+    });
+    expect(loopRedirect.ok).toBe(false);
+    if (!loopRedirect.ok) {
+      expect(loopRedirect.error).toContain("Too many redirects");
+    }
+    expect(hops).toBe(4); // initial + 3 redirects, then stops on the 4th 302
+
+    // 6. Rejects redirect missing Location header
+    const missingLoc = await fetchSkillUrl("https://example.com/noloc.md", {
+      fetchImpl: async () => new Response(null, { status: 302 }),
+    });
+    expect(missingLoc.ok).toBe(false);
+    if (!missingLoc.ok) {
+      expect(missingLoc.error).toContain("Location");
+    }
+  });
+
+  it("loads only skill summaries for MCP registration/catalog and fetches full content on demand for prompts/get", async () => {
+    const w = createWorker();
+    const app = await w.connect("Pi");
+    const created = await w.h.vault.createSkill({
+      slug: "lazy-skill",
+      name: "Lazy Skill",
+      description: "Loaded only when invoked",
+      content: "VERY_LONG_SKILL_BODY_CONTENT_12345",
+    });
+    if (!created.ok) throw new Error("setup failed");
+
+    const fullSpy = vi.spyOn(w.h.vault, "listActiveSkills");
+    const summarySpy = vi.spyOn(w.h.vault, "listActiveSkillSummaries");
+    const getSpy = vi.spyOn(w.h.vault, "getActiveSkill");
+
+    // Summary method itself must not return content
+    const summaries = await w.h.vault.listActiveSkillSummaries();
+    expect(summaries).toHaveLength(1);
+    expect("content" in summaries[0]).toBe(false);
+    summarySpy.mockClear();
+
+    // prompts/list and get_operating_guide and get_skill (no slug) must not load full skill bodies
+    const promptsList = await mcpRpc(w, app.access, "prompts/list", {});
+    expect(promptsList.result.prompts.map((p: any) => p.name)).toEqual(["lazy-skill"]);
+
+    const guideRes = await mcpRpc(w, app.access, "tools/call", { name: "get_operating_guide", arguments: {} });
+    expect(guideRes.result.content[0].text).toContain("- lazy-skill: Loaded only when invoked");
+
+    const listRes = await mcpRpc(w, app.access, "tools/call", { name: "get_skill", arguments: {} });
+    expect(JSON.parse(listRes.result.content[0].text).skills[0].slug).toBe("lazy-skill");
+
+    expect(fullSpy).not.toHaveBeenCalled();
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(summarySpy).toHaveBeenCalled();
+
+    // prompts/get loads full content on demand via getActiveSkill
+    const promptGet = await mcpRpc(w, app.access, "prompts/get", {
+      name: "lazy-skill",
+      arguments: { context: "Apply to PR #42" },
+    });
+    expect(getSpy).toHaveBeenCalledWith("lazy-skill");
+    expect(fullSpy).not.toHaveBeenCalled();
+    expect(promptGet.result.messages[0].content.text).toContain("VERY_LONG_SKILL_BODY_CONTENT_12345");
+    expect(promptGet.result.messages[0].content.text).toContain("Apply to PR #42");
+
+    // If the skill is disabled between registration and prompt invocation, prompt callback returns a clear message
+    getSpy.mockResolvedValueOnce({ skill: null, suggestions: [] });
+    const goneGet = await mcpRpc(w, app.access, "prompts/get", { name: "lazy-skill", arguments: {} });
+    expect(goneGet.result.messages[0].content.text).toContain("no longer available");
   });
 });

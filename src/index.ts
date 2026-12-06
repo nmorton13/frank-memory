@@ -1,8 +1,9 @@
 import OAuthProvider, { GrantType, OAuthError } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
+import { z } from "zod";
 import type { Env } from "./env";
 import { resolveCaller, signInConfigured } from "./auth";
-import { fillOwner, intParam, MAX_SKILL_FETCH_BYTES, normalizeSkillSourceUrl, parseSkillMarkdown, SKILL_STATUSES, type SkillStatus } from "./helpers";
+import { fetchSkillUrl, fillOwner, intParam, normalizeSkillSourceUrl, parseSkillMarkdown, SKILL_STATUSES, type SkillStatus } from "./helpers";
 import { connectInstructions } from "./connect";
 import { defaultGuide } from "./guide";
 import { buildMcpServer } from "./mcp";
@@ -20,6 +21,40 @@ function vaultStub(env: Env): DurableObjectStub<MemoryVault> {
 
 const json = (v: unknown, status = 200) =>
   new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+
+const httpUrlSchema = z.string().refine((s) => {
+  const t = s.trim();
+  if (!t) return true;
+  try {
+    const u = new URL(t);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}, "must be an http(s) URL");
+
+const skillBodySchema = z.object({
+  slug: z.string().optional(),
+  name: z.string().optional(),
+  description: z.string().optional(),
+  content: z.string().optional(),
+  markdown: z.string().optional(),
+  source: z.string().nullable().optional(),
+  source_url: httpUrlSchema.nullable().optional(),
+  url: z.string().optional(),
+  id: z.string().optional(),
+  enabled: z.boolean().optional(),
+  replace: z.boolean().optional(),
+  save: z.boolean().optional(),
+});
+
+function parseSkillBody(raw: unknown) {
+  const parsed = skillBodySchema.safeParse(raw);
+  if (parsed.success) return { ok: true as const, data: parsed.data };
+  const issue = parsed.error.issues[0];
+  const field = issue?.path?.length ? issue.path.join(".") : "body";
+  return { ok: false as const, error: `Invalid field "${field}": ${issue?.message ?? "invalid value"}` };
+}
 
 /** HTML responses: no framing (clickjacking), no referrer leaks, no caching. */
 function html(body: string, status = 200, extra?: HeadersInit) {
@@ -158,50 +193,42 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
     return json(await vault.listSkills({ status, enabledOnly: qp.get("enabled") === "1" }));
   }
   if (p === "/skills" && m === "POST") {
-    const b = await body();
-    if (typeof b.markdown === "string" && b.markdown.trim()) {
-      const parsed = parseSkillMarkdown(b.markdown, typeof b.slug === "string" ? b.slug : undefined);
+    const parsedBody = parseSkillBody(await body());
+    if (!parsedBody.ok) return json({ ok: false, error: parsedBody.error }, 400);
+    const b = parsedBody.data;
+    if (b.markdown?.trim()) {
+      const parsed = parseSkillMarkdown(b.markdown, b.slug);
       const res = await vault.createSkill({
-        slug: (typeof b.slug === "string" && b.slug.trim()) ? b.slug : (parsed.slug ?? undefined),
-        name: (typeof b.name === "string" && b.name.trim()) ? b.name : parsed.name,
-        description: (typeof b.description === "string" && b.description.trim()) ? b.description : parsed.description,
+        slug: b.slug?.trim() ? b.slug : (parsed.slug ?? undefined),
+        name: b.name?.trim() ? b.name : parsed.name,
+        description: b.description?.trim() ? b.description : parsed.description,
         content: parsed.content,
         enabled: b.enabled,
-        source_url: typeof b.source_url === "string" ? b.source_url : null,
-        source: typeof b.source === "string" ? b.source : "dashboard",
-        replace: !!b.replace,
+        source_url: b.source_url ?? null,
+        source: b.source ?? "dashboard",
+        replace: b.replace,
       }, "ui");
       return json(res, res.ok ? 200 : 400);
     }
     const res = await vault.createSkill({
-      slug: b.slug, name: b.name, description: String(b.description ?? ""), content: String(b.content ?? ""),
-      enabled: b.enabled, source_url: b.source_url ?? null, source: b.source ?? "dashboard", replace: !!b.replace,
+      slug: b.slug, name: b.name, description: b.description ?? "", content: b.content ?? "",
+      enabled: b.enabled, source_url: b.source_url ?? null, source: b.source ?? "dashboard", replace: b.replace,
     }, "ui");
     return json(res, res.ok ? 200 : 400);
   }
   if (p === "/skills/import-url" && m === "POST") {
-    const b = await body();
-    const norm = normalizeSkillSourceUrl(String(b.url ?? ""));
+    const parsedBody = parseSkillBody(await body());
+    if (!parsedBody.ok) return json({ ok: false, error: parsedBody.error }, 400);
+    const b = parsedBody.data;
+    const norm = normalizeSkillSourceUrl(b.url ?? "");
     if ("error" in norm) return json({ ok: false, error: norm.error }, 400);
-    let rawText: string;
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 10_000);
-      try {
-        const res = await fetch(norm.fetchUrl, { signal: ctrl.signal, headers: { "user-agent": "frank-memory-skill-importer" } });
-        if (!res.ok) return json({ ok: false, error: `Fetch failed (${res.status} ${res.statusText})` }, 502);
-        const buf = await res.arrayBuffer();
-        if (buf.byteLength > MAX_SKILL_FETCH_BYTES) return json({ ok: false, error: `File exceeds ${MAX_SKILL_FETCH_BYTES} bytes` }, 400);
-        rawText = new TextDecoder().decode(buf);
-      } finally { clearTimeout(timer); }
-    } catch (e) {
-      return json({ ok: false, error: `Could not fetch URL: ${(e as Error).message}` }, 502);
-    }
-    const parsed = parseSkillMarkdown(rawText, norm.fallbackSlug ?? undefined);
+    const fetched = await fetchSkillUrl(norm.fetchUrl);
+    if (!fetched.ok) return json({ ok: false, error: fetched.error }, fetched.status);
+    const parsed = parseSkillMarkdown(fetched.text, norm.fallbackSlug ?? undefined);
     if (!parsed.content) return json({ ok: false, error: "Fetched file was empty" }, 400);
     // Re-fetch of an existing skill: update that row by id and keep its slug and enabled state,
     // so a renamed skill is never duplicated and a different skill sharing the remote slug is never overwritten.
-    if (b.save && typeof b.id === "string" && b.id) {
+    if (b.save && b.id) {
       const cur = await vault.getSkill(b.id);
       if (!cur) return json({ ok: false, error: "skill not found" }, 404);
       const updated = await vault.updateSkill(cur.id, {
@@ -220,20 +247,24 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
         content: parsed.content,
         source_url: norm.sourceUrl,
         source: "url-import",
-        replace: !!b.replace,
+        replace: b.replace,
       }, "ui");
       return json(saved, saved.ok ? 200 : 400);
     }
     return json({ ok: true, parsed: { ...parsed, source_url: norm.sourceUrl } });
   }
   if ((r = p.match(/^\/skills\/([\w-]+)$/)) && m === "PATCH") {
-    const b = await body();
-    const res = await vault.updateSkill(r[1], b, "ui");
+    const parsedBody = parseSkillBody(await body());
+    if (!parsedBody.ok) return json({ ok: false, error: parsedBody.error }, 400);
+    const { slug, name, description, content, enabled, source_url } = parsedBody.data;
+    const res = await vault.updateSkill(r[1], { slug, name, description, content, enabled, source_url }, "ui");
     return json(res, res.ok ? 200 : 400);
   }
   if ((r = p.match(/^\/skills\/([\w-]+)\/approve$/)) && m === "POST") {
-    const b = await body();
-    const res = await vault.approveSkill(r[1], b, "ui");
+    const parsedBody = parseSkillBody(await body());
+    if (!parsedBody.ok) return json({ ok: false, error: parsedBody.error }, 400);
+    const { slug, name, description, content } = parsedBody.data;
+    const res = await vault.approveSkill(r[1], { slug, name, description, content }, "ui");
     return json(res, res.ok ? 200 : 400);
   }
   if ((r = p.match(/^\/skills\/([\w-]+)\/reject$/)) && m === "POST") {
@@ -304,7 +335,7 @@ const mcpApiHandler = {
       return new Response(JSON.stringify({ error: "invalid_token", error_description: "This app's access was revoked. Connect it again to continue." }), {
         status: 401, headers: { "content-type": "application/json", "www-authenticate": 'Bearer error="invalid_token"' },
       });
-    const [revoked, skills] = await Promise.all([vault.isGrantRevoked(grantId), vault.listActiveSkills()]);
+    const [revoked, skills] = await Promise.all([vault.isGrantRevoked(grantId), vault.listActiveSkillSummaries()]);
     if (revoked)
       return new Response(JSON.stringify({ error: "invalid_token", error_description: "This app's access was revoked. Connect it again to continue." }), {
         status: 401, headers: { "content-type": "application/json", "www-authenticate": 'Bearer error="invalid_token"' },

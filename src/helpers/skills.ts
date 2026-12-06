@@ -10,6 +10,8 @@ export const MAX_SKILL_DESC_LEN = 300;
 export const MAX_SKILL_CONTENT_LEN = 32_000;
 export const MAX_SKILL_REASON_LEN = 500;
 export const MAX_SKILL_FETCH_BYTES = 128_000;
+export const MAX_SKILL_REDIRECTS = 3;
+export const SKILL_FETCH_TIMEOUT_MS = 10_000;
 
 /** Normalize a skill slug into lowercase kebab-case (1..60 chars), or null if invalid. */
 export function normalizeSkillSlug(raw: string | null | undefined): string | null {
@@ -128,6 +130,114 @@ export function normalizeSkillSourceUrl(raw: string): { fetchUrl: string; source
   }
 
   return { fetchUrl, sourceUrl, fallbackSlug };
+}
+
+export type FetchSkillResult =
+  | { ok: true; text: string }
+  | { ok: false; status: 400 | 502; error: string };
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Fetch a remote SKILL.md URL with manual redirect validation (re-checking HTTPS and private-host
+ * rules on every hop), early Content-Length rejection, streaming byte cap, and a single timeout
+ * covering all hops and body reads.
+ */
+export async function fetchSkillUrl(
+  initialUrl: string,
+  opts: { fetchImpl?: typeof fetch; maxBytes?: number; maxRedirects?: number; timeoutMs?: number } = {},
+): Promise<FetchSkillResult> {
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  const maxBytes = opts.maxBytes ?? MAX_SKILL_FETCH_BYTES;
+  const maxRedirects = opts.maxRedirects ?? MAX_SKILL_REDIRECTS;
+  const timeoutMs = opts.timeoutMs ?? SKILL_FETCH_TIMEOUT_MS;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    let currentUrl = initialUrl;
+    let res: Response;
+    for (let hop = 0; ; hop++) {
+      res = await fetchFn(currentUrl, {
+        signal: ctrl.signal,
+        redirect: "manual",
+        headers: { "user-agent": "frank-memory-skill-importer" },
+      });
+      if (!REDIRECT_STATUSES.has(res.status)) break;
+      await res.body?.cancel().catch(() => {});
+      if (hop >= maxRedirects) {
+        return { ok: false, status: 502, error: `Too many redirects (max ${maxRedirects})` };
+      }
+      const loc = res.headers.get("location");
+      if (!loc) {
+        return { ok: false, status: 502, error: `Redirect (${res.status}) missing Location header` };
+      }
+      let resolved: string;
+      try {
+        resolved = new URL(loc, currentUrl).toString();
+      } catch {
+        return { ok: false, status: 400, error: "Redirect target is not a valid URL" };
+      }
+      const nextNorm = normalizeSkillSourceUrl(resolved);
+      if ("error" in nextNorm) {
+        return { ok: false, status: 400, error: `Redirect blocked: ${nextNorm.error}` };
+      }
+      currentUrl = nextNorm.fetchUrl;
+    }
+
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false, status: 502, error: `Fetch failed (${res.status} ${res.statusText})` };
+    }
+
+    const cl = res.headers.get("content-length");
+    if (cl !== null) {
+      const len = Number(cl);
+      if (Number.isFinite(len) && len > maxBytes) {
+        await res.body?.cancel().catch(() => {});
+        return { ok: false, status: 400, error: `File exceeds ${maxBytes} bytes` };
+      }
+    }
+
+    if (!res.body) {
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength > maxBytes) {
+        return { ok: false, status: 400, error: `File exceeds ${maxBytes} bytes` };
+      }
+      return { ok: true, text: new TextDecoder().decode(buf) };
+    }
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, status: 400, error: `File exceeds ${maxBytes} bytes` };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return { ok: true, text: new TextDecoder().decode(out) };
+  } catch (e) {
+    return { ok: false, status: 502, error: `Could not fetch URL: ${(e as Error).message}` };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface SkillSummary {

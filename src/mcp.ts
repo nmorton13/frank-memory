@@ -6,7 +6,7 @@ import {
   MEMORY_STATUSES, MEMORY_TYPES, slimMemory, withClient,
 } from "./helpers";
 import type { MemoryVault } from "./vault";
-import type { Skill } from "./vault/skills";
+import type { ActiveSkillSummary } from "./vault/skills";
 
 type Vault = DurableObjectStub<MemoryVault>;
 const json = (v: unknown) => ({ content: [{ type: "text" as const, text: typeof v === "string" ? v : JSON.stringify(v) }] });
@@ -18,8 +18,8 @@ export interface McpCaller {
   client?: string;
   /** OWNER_NAME setting, used in tool descriptions and server instructions. */
   ownerName?: string;
-  /** Enabled active skills to expose as MCP Prompts (zero context cost until invoked). */
-  skills?: Skill[];
+  /** Enabled active skill summaries to expose as MCP Prompts (content loaded on demand). */
+  skills?: ActiveSkillSummary[];
 }
 
 export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
@@ -39,7 +39,7 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
 
   const formatGuide = async () => {
     const [g, approvalMode, newerDefault, areas, skills] = await Promise.all([
-      vault.getOperatingGuide(), vault.getApprovalMode(), vault.newerDefaultGuide(), vault.listAreas(), vault.listActiveSkills(),
+      vault.getOperatingGuide(), vault.getApprovalMode(), vault.newerDefaultGuide(), vault.listAreas(), vault.listActiveSkillSummaries(),
     ]);
     const mode = approvalMode === "auto"
       ? "auto (your writes go active right away)"
@@ -237,7 +237,7 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
     annotations: { readOnlyHint: true },
   }, async ({ slug }) => {
     if (!slug?.trim()) {
-      const active = await vault.listActiveSkills();
+      const active = await vault.listActiveSkillSummaries();
       return json({ skills: active.map(({ slug: s, name, description, updated_at }) => ({ slug: s, name, description, updated_at })) });
     }
     const { skill, suggestions } = await vault.getActiveSkill(slug);
@@ -295,20 +295,37 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
           context: z.string().optional().describe("Optional input, draft, or task context to apply this skill to"),
         }),
       },
-      ({ context }) => ({
-        description: sk.description,
-        messages: [
-          {
-            role: "user" as const,
-            content: {
-              type: "text" as const,
-              text: context?.trim()
-                ? `# Skill: ${sk.name}\n\n${sk.content}\n\n---\n\n${context.trim()}`
-                : `# Skill: ${sk.name}\n\n${sk.content}`,
+      async ({ context }) => {
+        const { skill } = await vault.getActiveSkill(sk.slug);
+        if (!skill) {
+          return {
+            description: sk.description,
+            messages: [
+              {
+                role: "user" as const,
+                content: {
+                  type: "text" as const,
+                  text: `Skill "${sk.slug}" is no longer available (it may have been disabled or deleted).`,
+                },
+              },
+            ],
+          };
+        }
+        return {
+          description: skill.description,
+          messages: [
+            {
+              role: "user" as const,
+              content: {
+                type: "text" as const,
+                text: context?.trim()
+                  ? `# Skill: ${skill.name}\n\n${skill.content}\n\n---\n\n${context.trim()}`
+                  : `# Skill: ${skill.name}\n\n${skill.content}`,
+              },
             },
-          },
-        ],
-      }),
+          ],
+        };
+      },
     );
   }
 

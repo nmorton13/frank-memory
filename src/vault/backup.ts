@@ -76,7 +76,7 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
   }
   const count = (table: string) => deps.sql.exec(`SELECT COUNT(*) AS n FROM ${table}`).one().n as number;
   if (!opts.replace && (count("memories") || count("exclusions") || count("batches") || count("skills")))
-    return { ok: false, not_empty: true, error: "This vault already has memories. Restoring replaces everything in it; download a backup of it first, then restore with replace." };
+    return { ok: false, not_empty: true, error: "This vault already has data (memories or skills). Restoring replaces everything in it; download a backup of it first, then restore with replace." };
 
   const previous = deps.sql.exec(`SELECT id FROM memories`).toArray().map((r) => r.id as string);
   const reembed = memories.filter((m) => !m.embedding && m.status !== "rejected").length;
