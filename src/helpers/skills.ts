@@ -92,6 +92,16 @@ export function parseSkillMarkdown(raw: string, fallbackSlug?: string): ParsedSk
 
 const PRIVATE_HOST_RE = /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0|\[::1\]|::1|172\.(1[6-9]|2\d|3[01])\.)/i;
 
+/** Return true if raw is a syntactically valid http:// or https:// URL. */
+export function isHttpUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Validate an external skill URL and rewrite GitHub blob URLs to raw.githubusercontent.com.
  * Blocks non-HTTPS URLs and private/local hostnames.

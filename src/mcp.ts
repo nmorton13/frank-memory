@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
-  fillOwner, MAX_CONTENT_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MAX_SESSION_LEN,
+  fillOwner, isHttpUrl, MAX_CONTENT_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MAX_SESSION_LEN,
   MAX_SKILL_CONTENT_LEN, MAX_SKILL_DESC_LEN, MAX_SKILL_NAME_LEN, MAX_SKILL_REASON_LEN, MAX_SKILL_SLUG_LEN,
   MEMORY_STATUSES, MEMORY_TYPES, slimMemory, withClient,
 } from "./helpers";
@@ -269,6 +269,7 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
       content: z.string().min(1).max(MAX_SKILL_CONTENT_LEN).describe("Full markdown instructions for the skill"),
       reason: z.string().max(MAX_SKILL_REASON_LEN).optional().describe("Short explanation of why this skill is worth keeping or updating"),
       source: z.string().max(200).optional().describe("Where the skill came from, e.g. 'claude-code session'"),
+      source_url: z.string().max(500).refine((s) => !s.trim() || isHttpUrl(s), "must be an http(s) URL").optional().describe("Optional http(s) source URL (e.g. GitHub SKILL.md URL) for one-click re-fetch in the dashboard"),
     }),
   }, async (a) => {
     const r = await vault.proposeSkill({ ...a, source: src(a.source) }, actor);

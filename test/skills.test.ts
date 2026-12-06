@@ -280,6 +280,7 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
         description: "Multi-pass writing workflow",
         content: "## Pass 1\nThesis first.",
         reason: "Worked great on the last draft",
+        source_url: "https://github.com/example/skills/blob/main/compound-writing/SKILL.md",
       },
     });
     const propJson = JSON.parse(propRes.result.content[0].text);
@@ -287,15 +288,29 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
     expect(propJson.status).toBe("proposed");
     expect(propJson.note).toContain("Inbox");
 
+    // Non-http(s) source_url is rejected by propose_skill
+    const badPropRes = await mcpRpc(w, app.access, "tools/call", {
+      name: "propose_skill",
+      arguments: {
+        slug: "bad-url-skill",
+        description: "Bad URL",
+        content: "Body",
+        source_url: "javascript:alert(1)",
+      },
+    });
+    expect(badPropRes.error || badPropRes.result?.isError).toBeTruthy();
+
     // Not yet in prompts/list until approved
     const promptsBefore = await mcpRpc(w, app.access, "prompts/list", {});
     expect(promptsBefore.result.prompts.map((p: any) => p.name)).toEqual(["reframe"]);
 
-    // Owner approves via HTTP API -> immediately appears in prompts/list
+    // Owner approves via HTTP API -> immediately appears in prompts/list and preserves source_url
     const approveRes = await w.api(`/skills/${propJson.id}/approve`, "POST", {});
     expect(approveRes.status).toBe(200);
     const promptsAfter = await mcpRpc(w, app.access, "prompts/list", {});
     expect(promptsAfter.result.prompts.map((p: any) => p.name)).toEqual(["compound-writing", "reframe"]);
+    const getCompound = await mcpRpc(w, app.access, "tools/call", { name: "get_skill", arguments: { slug: "compound-writing" } });
+    expect(JSON.parse(getCompound.result.content[0].text).source_url).toBe("https://github.com/example/skills/blob/main/compound-writing/SKILL.md");
   });
 
   it("imports a GitHub blob SKILL.md URL via /api/skills/import-url", async () => {

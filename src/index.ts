@@ -3,7 +3,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import type { Env } from "./env";
 import { resolveCaller, signInConfigured } from "./auth";
-import { fetchSkillUrl, fillOwner, intParam, normalizeSkillSourceUrl, parseSkillMarkdown, SKILL_STATUSES, type SkillStatus } from "./helpers";
+import { fetchSkillUrl, fillOwner, intParam, isHttpUrl, normalizeSkillSourceUrl, parseSkillMarkdown, SKILL_STATUSES, type SkillStatus } from "./helpers";
 import { connectInstructions } from "./connect";
 import { defaultGuide } from "./guide";
 import { buildMcpServer } from "./mcp";
@@ -22,16 +22,7 @@ function vaultStub(env: Env): DurableObjectStub<MemoryVault> {
 const json = (v: unknown, status = 200) =>
   new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 
-const httpUrlSchema = z.string().refine((s) => {
-  const t = s.trim();
-  if (!t) return true;
-  try {
-    const u = new URL(t);
-    return u.protocol === "http:" || u.protocol === "https:";
-  } catch {
-    return false;
-  }
-}, "must be an http(s) URL");
+const httpUrlSchema = z.string().refine((s) => !s.trim() || isHttpUrl(s), "must be an http(s) URL");
 
 const skillBodySchema = z.object({
   slug: z.string().optional(),
