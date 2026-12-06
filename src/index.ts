@@ -2,7 +2,7 @@ import OAuthProvider, { GrantType, OAuthError } from "@cloudflare/workers-oauth-
 import { createMcpHandler } from "agents/mcp/server";
 import type { Env } from "./env";
 import { resolveCaller, signInConfigured } from "./auth";
-import { fillOwner, intParam } from "./helpers";
+import { fillOwner, intParam, MAX_SKILL_FETCH_BYTES, normalizeSkillSourceUrl, parseSkillMarkdown, SKILL_STATUSES, type SkillStatus } from "./helpers";
 import { connectInstructions } from "./connect";
 import { defaultGuide } from "./guide";
 import { buildMcpServer } from "./mcp";
@@ -151,6 +151,86 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
   }
   if (p === "/batches" && m === "GET") return json(await vault.listBatches());
   if ((r = p.match(/^\/batches\/([\w-]+)\/undo$/)) && m === "POST") return json(await vault.undoBatch(r[1], "ui"));
+  // Skills (owner-managed playbooks + agent-proposed skills awaiting Inbox review)
+  if (p === "/skills" && m === "GET") {
+    const st = qp.get("status");
+    const status = st && (SKILL_STATUSES as readonly string[]).includes(st) ? (st as SkillStatus) : undefined;
+    return json(await vault.listSkills({ status, enabledOnly: qp.get("enabled") === "1" }));
+  }
+  if (p === "/skills" && m === "POST") {
+    const b = await body();
+    if (typeof b.markdown === "string" && b.markdown.trim()) {
+      const parsed = parseSkillMarkdown(b.markdown, typeof b.slug === "string" ? b.slug : undefined);
+      const res = await vault.createSkill({
+        slug: (typeof b.slug === "string" && b.slug.trim()) ? b.slug : (parsed.slug ?? undefined),
+        name: (typeof b.name === "string" && b.name.trim()) ? b.name : parsed.name,
+        description: (typeof b.description === "string" && b.description.trim()) ? b.description : parsed.description,
+        content: parsed.content,
+        enabled: b.enabled,
+        source_url: typeof b.source_url === "string" ? b.source_url : null,
+        source: typeof b.source === "string" ? b.source : "dashboard",
+        replace: !!b.replace,
+      }, "ui");
+      return json(res, res.ok ? 200 : 400);
+    }
+    const res = await vault.createSkill({
+      slug: b.slug, name: b.name, description: String(b.description ?? ""), content: String(b.content ?? ""),
+      enabled: b.enabled, source_url: b.source_url ?? null, source: b.source ?? "dashboard", replace: !!b.replace,
+    }, "ui");
+    return json(res, res.ok ? 200 : 400);
+  }
+  if (p === "/skills/import-url" && m === "POST") {
+    const b = await body();
+    const norm = normalizeSkillSourceUrl(String(b.url ?? ""));
+    if ("error" in norm) return json({ ok: false, error: norm.error }, 400);
+    let rawText: string;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10_000);
+      try {
+        const res = await fetch(norm.fetchUrl, { signal: ctrl.signal, headers: { "user-agent": "frank-memory-skill-importer" } });
+        if (!res.ok) return json({ ok: false, error: `Fetch failed (${res.status} ${res.statusText})` }, 502);
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength > MAX_SKILL_FETCH_BYTES) return json({ ok: false, error: `File exceeds ${MAX_SKILL_FETCH_BYTES} bytes` }, 400);
+        rawText = new TextDecoder().decode(buf);
+      } finally { clearTimeout(timer); }
+    } catch (e) {
+      return json({ ok: false, error: `Could not fetch URL: ${(e as Error).message}` }, 502);
+    }
+    const parsed = parseSkillMarkdown(rawText, norm.fallbackSlug ?? undefined);
+    if (!parsed.content) return json({ ok: false, error: "Fetched file was empty" }, 400);
+    if (b.save) {
+      const saved = await vault.createSkill({
+        slug: parsed.slug ?? norm.fallbackSlug ?? undefined,
+        name: parsed.name || (parsed.slug ?? norm.fallbackSlug ?? "Imported Skill"),
+        description: parsed.description || `Imported from ${norm.sourceUrl}`,
+        content: parsed.content,
+        source_url: norm.sourceUrl,
+        source: "url-import",
+        replace: !!b.replace,
+      }, "ui");
+      return json(saved, saved.ok ? 200 : 400);
+    }
+    return json({ ok: true, parsed: { ...parsed, source_url: norm.sourceUrl } });
+  }
+  if ((r = p.match(/^\/skills\/([\w-]+)$/)) && m === "PATCH") {
+    const b = await body();
+    const res = await vault.updateSkill(r[1], b, "ui");
+    return json(res, res.ok ? 200 : 400);
+  }
+  if ((r = p.match(/^\/skills\/([\w-]+)\/approve$/)) && m === "POST") {
+    const b = await body();
+    const res = await vault.approveSkill(r[1], b, "ui");
+    return json(res, res.ok ? 200 : 400);
+  }
+  if ((r = p.match(/^\/skills\/([\w-]+)\/reject$/)) && m === "POST") {
+    const res = await vault.rejectSkill(r[1], "ui");
+    return json(res, res.ok ? 200 : 400);
+  }
+  if ((r = p.match(/^\/skills\/([\w-]+)$/)) && m === "DELETE") {
+    const res = await vault.deleteSkill(r[1], "ui");
+    return json(res, res.ok ? 200 : 404);
+  }
   if (p === "/exclusions" && m === "GET") return json(await vault.listExclusions());
   if ((r = p.match(/^\/exclusions\/([\w-]+)$/)) && m === "DELETE") return json(await vault.deleteExclusion(r[1], "ui"));
   if (p === "/audit" && m === "GET") return json(await vault.recentAudit(intParam(qp.get("limit"), 50, 1, 500)));
@@ -207,12 +287,17 @@ const mcpApiHandler = {
     const vault = vaultStub(env);
     // KV is eventually consistent and a refresh can race a revoke, so check the vault's own revoked list.
     const grantId = grantIdOf(req);
-    if (!grantId || (await vault.isGrantRevoked(grantId)))
+    if (!grantId)
+      return new Response(JSON.stringify({ error: "invalid_token", error_description: "This app's access was revoked. Connect it again to continue." }), {
+        status: 401, headers: { "content-type": "application/json", "www-authenticate": 'Bearer error="invalid_token"' },
+      });
+    const [revoked, skills] = await Promise.all([vault.isGrantRevoked(grantId), vault.listActiveSkills()]);
+    if (revoked)
       return new Response(JSON.stringify({ error: "invalid_token", error_description: "This app's access was revoked. Connect it again to continue." }), {
         status: 401, headers: { "content-type": "application/json", "www-authenticate": 'Bearer error="invalid_token"' },
       });
     const allowedHostnames = mcpAllowedHostnames(env);
-    return createMcpHandler(() => buildMcpServer(vault, { client: props.clientName, ownerName: env.OWNER_NAME }), {
+    return createMcpHandler(() => buildMcpServer(vault, { client: props.clientName, ownerName: env.OWNER_NAME, skills }), {
       route: "/mcp",
       ...(allowedHostnames?.length ? { allowedHostnames } : {}),
     })(req, env, ctx);

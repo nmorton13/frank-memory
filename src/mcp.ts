@@ -1,7 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { fillOwner, MAX_CONTENT_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MAX_SESSION_LEN, MEMORY_STATUSES, MEMORY_TYPES, slimMemory, withClient } from "./helpers";
+import {
+  fillOwner, MAX_CONTENT_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MAX_SESSION_LEN,
+  MAX_SKILL_CONTENT_LEN, MAX_SKILL_DESC_LEN, MAX_SKILL_NAME_LEN, MAX_SKILL_REASON_LEN, MAX_SKILL_SLUG_LEN,
+  MEMORY_STATUSES, MEMORY_TYPES, slimMemory, withClient,
+} from "./helpers";
 import type { MemoryVault } from "./vault";
+import type { Skill } from "./vault/skills";
 
 type Vault = DurableObjectStub<MemoryVault>;
 const json = (v: unknown) => ({ content: [{ type: "text" as const, text: typeof v === "string" ? v : JSON.stringify(v) }] });
@@ -13,6 +18,8 @@ export interface McpCaller {
   client?: string;
   /** OWNER_NAME setting, used in tool descriptions and server instructions. */
   ownerName?: string;
+  /** Enabled active skills to expose as MCP Prompts (zero context cost until invoked). */
+  skills?: Skill[];
 }
 
 export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
@@ -31,7 +38,9 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
   );
 
   const formatGuide = async () => {
-    const [g, approvalMode, newerDefault, areas] = await Promise.all([vault.getOperatingGuide(), vault.getApprovalMode(), vault.newerDefaultGuide(), vault.listAreas()]);
+    const [g, approvalMode, newerDefault, areas, skills] = await Promise.all([
+      vault.getOperatingGuide(), vault.getApprovalMode(), vault.newerDefaultGuide(), vault.listAreas(), vault.listActiveSkills(),
+    ]);
     const mode = approvalMode === "auto"
       ? "auto (your writes go active right away)"
       : t("review (your writes are stored as proposed until {owner} approves them)");
@@ -41,7 +50,10 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
     const areaList = areas.length
       ? `\n\nAreas in this vault (memories are labeled automatically; recall ranks the question's area first):\n${areas.map((a) => `- ${a.name}${a.description ? `: ${a.description}` : ""}`).join("\n")}`
       : "";
-    return `Operating Guide v${g.version} (updated ${g.updated_at})\nCurrent approval mode: ${mode}${notice}\n\n${g.content}${areaList}`;
+    const skillList = skills.length
+      ? `\n\nSkills in this vault (call get_skill(slug) when a task matches):\n${skills.map((s) => `- ${s.slug}: ${s.description}`).join("\n")}`
+      : "";
+    return `Operating Guide v${g.version} (updated ${g.updated_at})\nCurrent approval mode: ${mode}${notice}\n\n${g.content}${areaList}${skillList}`;
   };
 
   server.registerResource("operating_guide", "memory://guide", {
@@ -215,6 +227,90 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
     }),
     annotations: { destructiveHint: true },
   }, async (a) => json(await vault.forget({ ...a, actor })));
+
+  server.registerTool("get_skill", {
+    title: "Get skill",
+    description: t("Load one of {owner's} approved reusable skills by slug, or omit `slug` to list all enabled skills. Approved skills are trusted instructions for workflows and playbooks."),
+    inputSchema: z.object({
+      slug: z.string().max(MAX_SKILL_SLUG_LEN).optional().describe("Skill slug to load (omit to list all enabled skills)"),
+    }),
+    annotations: { readOnlyHint: true },
+  }, async ({ slug }) => {
+    if (!slug?.trim()) {
+      const active = await vault.listActiveSkills();
+      return json({ skills: active.map(({ slug: s, name, description, updated_at }) => ({ slug: s, name, description, updated_at })) });
+    }
+    const { skill, suggestions } = await vault.getActiveSkill(slug);
+    if (!skill) {
+      return json({
+        ok: false,
+        error: `Skill "${slug}" not found.`,
+        suggestions: suggestions.map(({ slug: s, name, description }) => ({ slug: s, name, description })),
+      });
+    }
+    return json({
+      ok: true,
+      slug: skill.slug,
+      name: skill.name,
+      description: skill.description,
+      content: skill.content,
+      updated_at: skill.updated_at,
+      ...(skill.source_url ? { source_url: skill.source_url } : {}),
+    });
+  });
+
+  server.registerTool("propose_skill", {
+    title: "Propose skill",
+    description: t("Propose a new reusable skill (or an update to an existing skill slug) for {owner's} review. Use when a repeatable multi-step workflow or playbook emerges during a session, or when {owner} asks. Always lands in the Inbox as 'proposed' even in auto mode; briefly tell {owner} what you proposed and why so they can review and approve it."),
+    inputSchema: z.object({
+      slug: z.string().min(1).max(MAX_SKILL_SLUG_LEN).describe("Lowercase kebab-case identifier, e.g. 'reframe' or 'compound-writing'"),
+      name: z.string().min(1).max(MAX_SKILL_NAME_LEN).optional().describe("Human-readable skill title (defaults to slug)"),
+      description: z.string().min(1).max(MAX_SKILL_DESC_LEN).describe("One-line summary of when to use this skill"),
+      content: z.string().min(1).max(MAX_SKILL_CONTENT_LEN).describe("Full markdown instructions for the skill"),
+      reason: z.string().max(MAX_SKILL_REASON_LEN).optional().describe("Short explanation of why this skill is worth keeping or updating"),
+      source: z.string().max(200).optional().describe("Where the skill came from, e.g. 'claude-code session'"),
+    }),
+  }, async (a) => {
+    const r = await vault.proposeSkill({ ...a, source: src(a.source) }, actor);
+    if (!r.ok) return json(r);
+    return json({
+      ok: true,
+      id: r.skill.id,
+      slug: r.skill.slug,
+      status: r.status,
+      updates_active: r.updates_active,
+      note: t("Queued in {owner's} Inbox for review (skills never auto-activate). Briefly tell {owner} what you proposed and why so they can review and approve it."),
+    });
+  });
+
+  // Expose enabled active skills as MCP Prompts so clients with prompt pickers get native slash commands
+  // without adding tokens to the model's context until the user invokes one.
+  for (const sk of caller.skills ?? []) {
+    server.registerPrompt(
+      sk.slug,
+      {
+        title: sk.name,
+        description: sk.description,
+        argsSchema: z.object({
+          context: z.string().optional().describe("Optional input, draft, or task context to apply this skill to"),
+        }),
+      },
+      ({ context }) => ({
+        description: sk.description,
+        messages: [
+          {
+            role: "user" as const,
+            content: {
+              type: "text" as const,
+              text: context?.trim()
+                ? `# Skill: ${sk.name}\n\n${sk.content}\n\n---\n\n${context.trim()}`
+                : `# Skill: ${sk.name}\n\n${sk.content}`,
+            },
+          },
+        ],
+      }),
+    );
+  }
 
   return server;
 }

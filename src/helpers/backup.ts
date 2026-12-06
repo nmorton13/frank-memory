@@ -1,6 +1,7 @@
 // Retention configuration and versioned full-vault backup format/validation.
 import { isSessionProvenance, MEMORY_STATUSES, MEMORY_TYPES } from "./core";
 import { normalizeArea } from "./areas";
+import { normalizeSkillSlug, SKILL_STATUSES } from "./skills";
 
 /** How long history is kept before the daily cleanup removes it. 0 = keep forever. */
 export const RETENTION_KEYS = ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"] as const;
@@ -61,6 +62,13 @@ export interface BackupStaged {
   created_at: string; updated_at: string;
 }
 
+export interface BackupSkill {
+  id: string; slug: string; name: string; description: string; content: string;
+  status: string; enabled: boolean | number;
+  source_url?: string | null; source?: string | null; reason?: string | null;
+  created_at: string; updated_at: string;
+}
+
 export interface Backup {
   format: typeof BACKUP_FORMAT; version: number; exported_at: string; embed_model: string;
   guide: { content: string; version: number; updated_at: string };
@@ -75,6 +83,8 @@ export interface Backup {
   sessions?: BackupSession[];
   /** Optional: staged digest candidates (absent in older backups). */
   staged_candidates?: BackupStaged[];
+  /** Optional: reusable skills (absent in older backups). */
+  skills?: BackupSkill[];
 }
 
 /** Validate an uploaded backup. Returns the backup, or an error naming the first problem found. */
@@ -114,7 +124,11 @@ export function parseBackup(x: unknown): { backup: Backup } | { error: string } 
       STORED_TYPES.includes(s.type) && isSessionProvenance(s.provenance) &&
       Number.isInteger(s.score) && s.score >= 0 && s.score <= 8 &&
       Number.isInteger(s.seen_count) && s.seen_count >= 1 && str(s.content_hash) && str(s.created_at) && str(s.updated_at) &&
-      opt(s.session_id) && opt(s.embedding)));
+      opt(s.session_id) && opt(s.embedding))) ??
+    (o.skills === undefined ? null : list("skills", (s) => id(s.id) && str(s.slug) && normalizeSkillSlug(s.slug) === s.slug &&
+      str(s.name) && s.name.trim() && str(s.description) && s.description.trim() && str(s.content) && s.content.trim() &&
+      (SKILL_STATUSES as readonly string[]).includes(s.status) && optFlag(s.enabled) &&
+      str(s.created_at) && str(s.updated_at) && [s.source_url, s.source, s.reason].every(opt)));
   if (problem) return { error: problem };
   if (!o.guide || !str(o.guide.content) || !o.guide.content.trim() || !Number.isInteger(o.guide.version) || !str(o.guide.updated_at)) return { error: "guide is malformed" };
   if (!o.settings || typeof o.settings !== "object" || Array.isArray(o.settings) || !Object.values(o.settings).every(str)) return { error: "settings must map names to strings" };

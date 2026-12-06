@@ -35,6 +35,12 @@ import {
   digestSessionsInBackground, expireSessions, expireStaged, listSessions as querySessions,
   listStaged as queryStaged, logSession as doLogSession, promoteStaged,
 } from "./vault/sessions";
+import {
+  approveSkill as doApproveSkill, createSkill as doCreateSkill, deleteSkill as doDeleteSkill,
+  getActiveSkillByQuery, getSkillById, listActiveSkills as queryActiveSkills, listSkills as querySkills,
+  proposeSkill as doProposeSkill, rejectSkill as doRejectSkill, SkillDeps, updateSkill as doUpdateSkill,
+} from "./vault/skills";
+import type { SkillStatus } from "./helpers";
 
 /**
  * One vault = one Durable Object (SQLite backend). Address with
@@ -763,13 +769,15 @@ export class MemoryVault extends DurableObject<Env> {
       `SELECT COUNT(*) AS n FROM memories WHERE ${STALE_PROJECT_SQL}`,
       new Date(Date.now() - staleDays * 86_400_000).toISOString(),
     ).one().n);
+    const proposed_skills = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM skills WHERE status = 'proposed'`).one().n);
+    const active_skills = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM skills WHERE status = 'active' AND enabled = 1`).one().n);
     const last = this.sql.exec(`SELECT value FROM settings WHERE key = 'last_cleanup'`).toArray()[0];
     return {
       approval_mode: this.approvalMode(),
       retention: this.retention(),
       project_stale_days: staleDays,
       last_cleanup: last ? JSON.parse(last.value as string) : null,
-      counts, conflicts, flagged, stale_projects,
+      counts, conflicts, flagged, stale_projects, proposed_skills, active_skills,
       index: await this.indexStatus(),
     };
   }
@@ -943,4 +951,22 @@ export class MemoryVault extends DurableObject<Env> {
   async repairDoctor(action: "retry_jobs" | "reembed_missing" | "refresh_summaries", actor = "ui") {
     return repairDoctorVault(this.diagnosticsDeps(), action, actor);
   }
+
+  // ---------- skills (delegated to ./vault/skills.ts) ----------
+  private skillDeps(): SkillDeps {
+    return {
+      sql: this.sql,
+      audit: (action, memoryId, actor, details) => this.audit(action, memoryId, actor, details),
+    };
+  }
+  async listSkills(opts: { status?: SkillStatus; enabledOnly?: boolean } = {}) { return querySkills(this.sql, opts); }
+  async listActiveSkills() { return queryActiveSkills(this.sql); }
+  async getSkill(id: string) { return getSkillById(this.sql, id); }
+  async getActiveSkill(query: string) { return getActiveSkillByQuery(this.sql, query); }
+  async createSkill(input: Parameters<typeof doCreateSkill>[1], actor = "ui") { return doCreateSkill(this.skillDeps(), input, actor); }
+  async proposeSkill(input: Parameters<typeof doProposeSkill>[1], actor = "mcp") { return doProposeSkill(this.skillDeps(), input, actor); }
+  async updateSkill(id: string, patch: Parameters<typeof doUpdateSkill>[2], actor = "ui") { return doUpdateSkill(this.skillDeps(), id, patch, actor); }
+  async approveSkill(id: string, overrides?: Parameters<typeof doApproveSkill>[2], actor = "ui") { return doApproveSkill(this.skillDeps(), id, overrides, actor); }
+  async rejectSkill(id: string, actor = "ui") { return doRejectSkill(this.skillDeps(), id, actor); }
+  async deleteSkill(id: string, actor = "ui") { return doDeleteSkill(this.skillDeps(), id, actor); }
 }
