@@ -1,4 +1,4 @@
-// Durable Object SQLite schema and idempotent v1..v17 migrations.
+// Durable Object SQLite schema and idempotent v1..v18 migrations.
 import type { Env } from "../env";
 import { defaultGuide } from "../guide";
 import { collapseVia, ownerTagBlocklist, parseStoredTags } from "../helpers";
@@ -274,4 +274,22 @@ export function migrateVault(sql: SqlStorage, env: Env, hooks: MigrationHooks) {
       }
     }
   }
+  // v18: owner-curated and agent-proposed reusable skills (isolated from memories).
+  sql.exec(`CREATE TABLE IF NOT EXISTS skills (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','proposed','rejected')),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    source_url TEXT,
+    source TEXT,
+    reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`);
+  sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_skills_active_slug ON skills(slug) WHERE status = 'active'`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_skills_status ON skills(status, updated_at)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_skills_slug ON skills(slug, status)`);
 }

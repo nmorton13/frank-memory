@@ -75,6 +75,7 @@
   <button data-tab="inbox" class="active" onclick="showTab('inbox')">Inbox <span id="b_inbox" class="badge" style="display:none"></span></button>
   <button data-tab="memories" onclick="showTab('memories')">Memories</button>
   <button data-tab="areas" onclick="showTab('areas')">Areas</button>
+  <button data-tab="skills" onclick="showTab('skills')">Skills <span id="b_skills" class="pill" style="display:none;margin-left:.25rem"></span></button>
   <button data-tab="import" onclick="showTab('import')">Import &amp; Backup</button>
   <button data-tab="activity" onclick="showTab('activity')">Activity</button>
   <button data-tab="settings" onclick="showTab('settings')">Settings &amp; Guide</button>
@@ -86,6 +87,12 @@
       <h2>Pending approval <span id="pcount" class="pill st-proposed">0</span><span class="sp" style="flex:1"></span>
         <span class="meta">Keys: <span class="kbd">j</span>/<span class="kbd">k</span> move · <span class="kbd">a</span> approve · <span class="kbd">r</span> reject · <span class="kbd">e</span> edit</span></h2>
       <div id="pending" class="muted">Loading…</div>
+    </section>
+
+    <section>
+      <h2>Proposed skills <span id="skcount" class="pill st-proposed">0</span></h2>
+      <p class="meta" style="margin-top:0">Skills proposed by agents during sessions. Skills are trusted instructions and always require your approval before any agent can load them.</p>
+      <div id="proposed-skills" class="muted">Loading…</div>
     </section>
 
     <section>
@@ -139,6 +146,37 @@
       <h2 style="margin-top:1rem">Recent automatic merges</h2>
       <p class="meta" style="margin-top:0">When two memories repeat the same fact (often saved by two different agents), they are replaced by one. The originals stay in history, and Undo brings them back.</p>
       <div id="merges" class="muted"></div>
+    </section>
+  </div>
+
+  <!-- SKILLS -->
+  <div id="tab-skills" class="tab-panel">
+    <section>
+      <h2>Skills</h2>
+      <p class="meta" style="margin-top:0">Reusable markdown playbooks and workflows served to every connected agent via <code>get_skill</code>, the Operating Guide catalog, and MCP Prompts (slash commands). Isolated from memories.</p>
+
+      <details id="skill-form-wrap" style="margin:.6rem 0">
+        <summary>Add or import a skill</summary>
+        <div style="margin-top:.6rem;display:grid;gap:.5rem">
+          <div class="row">
+            <input id="sk_url" placeholder="GitHub or raw SKILL.md URL (e.g. https://github.com/cursor/plugins/blob/main/pstack/skills/reframe/SKILL.md)" style="flex:1;min-width:260px">
+            <button class="sm" onclick="importSkillUrl()">Fetch URL</button>
+          </div>
+          <div class="row">
+            <input id="sk_slug" placeholder="slug (e.g. reframe)" style="width:180px">
+            <input id="sk_name" placeholder="Name (e.g. Reframe)" style="width:220px">
+            <input id="sk_desc" placeholder="One-line trigger description (when to use this skill)" style="flex:1;min-width:240px">
+          </div>
+          <textarea id="sk_content" rows="8" placeholder="Full markdown instructions (or paste a full SKILL.md with YAML frontmatter and click Save)"></textarea>
+          <div class="row">
+            <button class="p" onclick="saveNewSkill()">Save skill (active)</button>
+            <button class="sm" onclick="clearSkillForm()">Clear</button>
+            <span id="sk_status" class="meta"></span>
+          </div>
+        </div>
+      </details>
+
+      <div id="skills-list" class="muted" style="margin-top:.8rem">Loading…</div>
     </section>
   </div>
 
@@ -274,6 +312,7 @@ function showTab(name) {
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + name));
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   if (name === "activity") loadAudit();
+  if (name === "skills") loadSkills();
   if (name === "import") { loadBatches(); loadExclusions(); }
   if (name === "settings") { loadApps(); loadDoctor(); loadGuide(); }
 }
@@ -374,20 +413,28 @@ async function loadSettings() {
   const ix = s.index;
   $("indexstatus").textContent = !ix || !ix.pending ? "Search index is up to date."
     : "Search index: " + ix.pending + " waiting" + (ix.failing ? ", " + ix.failing + " failing (" + ix.last_error + "), next retry " + fmt(ix.next_retry) : "") + ". Keyword search covers them meanwhile.";
-  const inboxTotal = Number(s.counts.proposed || 0) + Number(s.conflicts || 0) + Number(s.flagged || 0) + Number(s.stale_projects || 0);
+  const inboxTotal = Number(s.counts.proposed || 0) + Number(s.proposed_skills || 0) + Number(s.conflicts || 0) + Number(s.flagged || 0) + Number(s.stale_projects || 0);
   const b = $("b_inbox");
   b.textContent = inboxTotal;
   b.style.display = inboxTotal > 0 ? "inline-block" : "none";
+  const bs = $("b_skills");
+  if (bs) {
+    const sc = Number(s.active_skills || 0);
+    bs.textContent = sc;
+    bs.style.display = sc > 0 ? "inline-block" : "none";
+  }
 }
 
 async function loadInbox() {
-  const [p, c, f, s] = await Promise.all([
+  const [p, ps, c, f, s] = await Promise.all([
     call("/memories?status=proposed&limit=200"),
+    call("/skills?status=proposed"),
     call("/memories?conflicts=1&limit=200"),
     call("/memories?flagged=1&limit=200"),
     call("/memories?stale=1&limit=200"),
   ]);
   $("pcount").textContent = p.total; render("pending", p.memories, "pending");
+  $("skcount").textContent = ps.length; renderProposedSkills(ps);
   $("ccount").textContent = c.total; render("conflicts", c.memories, "conflict");
   $("fcount").textContent = f.total; render("flagged", f.memories, "flagged");
   $("scount").textContent = s.total; render("stale", s.memories, "stale");
@@ -715,7 +762,171 @@ async function repairDoctor(action) {
   if (r.ok) { toast("Repair queued (" + action + ")"); loadDoctor(); loadSettings(); }
 }
 
-async function refresh() { await Promise.all([loadSettings(), loadInbox(), loadAreas(), loadMerges(), loadList(), loadBatches()]); }
+async function refresh() { await Promise.all([loadSettings(), loadInbox(), loadAreas(), loadSkills(), loadMerges(), loadList(), loadBatches()]); }
+
+// ---------- Skills UI ----------
+const skillCache = {};
+
+function renderProposedSkills(rows) {
+  for (const s of rows) skillCache[s.id] = s;
+  if (!rows.length) { $("proposed-skills").innerHTML = '<span class="muted">Nothing here.</span>'; return; }
+  $("proposed-skills").innerHTML = rows.map((s) => {
+    const meta = [s.source && ("source: " + esc(s.source)), "proposed " + fmt(s.updated_at)].filter(Boolean).join(" · ");
+    const curBlock = s.existing_active
+      ? '<div class="sim"><b>Replaces active skill <code>' + esc(s.slug) + '</code>:</b> ' + esc(s.existing_active.description) +
+        '<details style="margin-top:.3rem"><summary class="meta">View current active instructions</summary><pre class="summary-box" style="white-space:pre-wrap;margin:.3rem 0">' + esc(s.existing_active.content) + '</pre></details></div>'
+      : '';
+    return '<div class="m" data-skill-id="' + esc(s.id) + '">' +
+      '<div class="row"><span class="pill area">' + esc(s.slug) + '</span><b>' + esc(s.name) + '</b>' +
+      (s.existing_active ? '<span class="pill st-proposed">updates active</span>' : '<span class="pill st-proposed">new skill</span>') + '</div>' +
+      '<div class="c" style="margin:.35rem 0">' + esc(s.description) + '</div>' +
+      (s.reason ? '<div class="meta" style="margin-bottom:.35rem"><b>Why:</b> ' + esc(s.reason) + '</div>' : '') +
+      curBlock +
+      '<details style="margin:.35rem 0"><summary class="meta">Preview instructions (' + s.content.length + ' chars)</summary>' +
+      '<pre class="summary-box" style="white-space:pre-wrap;margin:.3rem 0">' + esc(s.content) + '</pre></details>' +
+      '<div class="meta">' + meta + '</div>' +
+      '<div class="acts" style="margin-top:.4rem">' +
+        '<button class="p sm" onclick="approveSkill(\'' + esc(s.id) + '\')">' + (s.existing_active ? 'Approve &amp; replace' : 'Approve') + '</button>' +
+        '<button class="sm" onclick="editSkill(\'' + esc(s.id) + '\', true)">Edit &amp; Approve</button>' +
+        '<button class="d sm" onclick="rejectSkill(\'' + esc(s.id) + '\')">Reject</button>' +
+      '</div></div>';
+  }).join("");
+}
+
+async function loadSkills() {
+  const rows = await call("/skills?status=active");
+  for (const s of rows) skillCache[s.id] = s;
+  if (!rows.length) {
+    $("skills-list").innerHTML = '<span class="muted">No active skills yet. Click "Add or import a skill" above to paste a SKILL.md or import from a GitHub URL.</span>';
+    return;
+  }
+  $("skills-list").innerHTML = rows.map((s) => {
+    const meta = [
+      s.source && ("source: " + esc(s.source)),
+      "updated " + fmt(s.updated_at),
+      s.source_url && ('<a href="' + esc(s.source_url) + '" target="_blank" rel="noopener">source URL</a>'),
+    ].filter(Boolean).join(" · ");
+    return '<div class="m" data-skill-id="' + esc(s.id) + '">' +
+      '<div class="row">' +
+        '<span class="pill area">/' + esc(s.slug) + '</span>' +
+        '<b>' + esc(s.name) + '</b>' +
+        '<span class="pill ' + (s.enabled ? 'st-active' : 'st-superseded') + '">' + (s.enabled ? 'enabled' : 'disabled') + '</span>' +
+      '</div>' +
+      '<div class="c" style="margin:.35rem 0">' + esc(s.description) + '</div>' +
+      '<details style="margin:.35rem 0"><summary class="meta">Instructions (' + s.content.length + ' chars)</summary>' +
+      '<pre class="summary-box" style="white-space:pre-wrap;margin:.3rem 0">' + esc(s.content) + '</pre></details>' +
+      '<div class="meta">' + meta + '</div>' +
+      '<div class="acts" style="margin-top:.4rem">' +
+        '<button class="sm" onclick="toggleSkill(\'' + esc(s.id) + '\',' + (!s.enabled) + ')">' + (s.enabled ? 'Disable' : 'Enable') + '</button>' +
+        '<button class="sm" onclick="editSkill(\'' + esc(s.id) + '\', false)">Edit</button>' +
+        (s.source_url ? '<button class="sm" onclick="refetchSkill(\'' + esc(s.id) + '\')">Re-fetch URL</button>' : '') +
+        '<button class="d sm" onclick="deleteSkill(\'' + esc(s.id) + '\')">Delete</button>' +
+      '</div></div>';
+  }).join("");
+}
+
+function clearSkillForm() {
+  $("sk_url").value = ""; $("sk_slug").value = ""; $("sk_name").value = "";
+  $("sk_desc").value = ""; $("sk_content").value = ""; $("sk_status").textContent = "";
+}
+
+async function importSkillUrl() {
+  const url = $("sk_url").value.trim();
+  if (!url) return;
+  $("sk_status").textContent = "Fetching…";
+  const r = await call("/skills/import-url", "POST", { url });
+  if (!r.ok) { $("sk_status").textContent = r.error || "Fetch failed"; return; }
+  $("sk_slug").value = r.parsed.slug || "";
+  $("sk_name").value = r.parsed.name || "";
+  $("sk_desc").value = r.parsed.description || "";
+  $("sk_content").value = r.parsed.content || "";
+  $("sk_status").textContent = "Fetched! Review fields and click Save skill.";
+}
+
+async function saveNewSkill() {
+  const rawContent = $("sk_content").value.trim();
+  const slug = $("sk_slug").value.trim();
+  const name = $("sk_name").value.trim();
+  const description = $("sk_desc").value.trim();
+  const source_url = $("sk_url").value.trim() || null;
+  const payload = (!slug || !description) && rawContent.startsWith("---")
+    ? { markdown: rawContent, slug: slug || undefined, name: name || undefined, description: description || undefined, source_url }
+    : { slug, name: name || slug, description, content: rawContent, source_url };
+  const r = await call("/skills", "POST", payload);
+  if (!r.ok) { $("sk_status").textContent = r.error || "Could not save skill"; return; }
+  toast("Skill saved: " + r.skill.slug);
+  clearSkillForm();
+  $("skill-form-wrap").open = false;
+  refresh();
+}
+
+async function toggleSkill(id, enabled) {
+  const r = await call("/skills/" + encodeURIComponent(id), "PATCH", { enabled });
+  if (r.ok) { toast(enabled ? "Skill enabled" : "Skill disabled"); refresh(); }
+}
+
+async function refetchSkill(id) {
+  const s = skillCache[id];
+  if (!s || !s.source_url) return;
+  const r = await call("/skills/import-url", "POST", { url: s.source_url, save: true, id });
+  if (r.ok) { toast("Skill updated from source URL"); refresh(); }
+  else toast(r.error || "Re-fetch failed");
+}
+
+function editSkill(id, andApprove) {
+  const s = skillCache[id];
+  const card = document.querySelector('#tab-' + activeTab + ' [data-skill-id="' + CSS.escape(id) + '"]');
+  if (!s || !card) return;
+  card.innerHTML =
+    '<div style="display:grid;gap:.45rem">' +
+      '<div class="row">' +
+        '<input class="es-slug" style="width:160px" placeholder="slug">' +
+        '<input class="es-name" style="width:200px" placeholder="name">' +
+        '<input class="es-desc" style="flex:1;min-width:220px" placeholder="description">' +
+      '</div>' +
+      '<textarea class="es-content" rows="10"></textarea>' +
+      '<div class="row">' +
+        '<button class="p sm es-save">' + (andApprove ? 'Approve &amp; Save' : 'Save') + '</button>' +
+        '<button class="sm es-cancel">Cancel</button>' +
+      '</div>' +
+    '</div>';
+  card.querySelector(".es-slug").value = s.slug;
+  card.querySelector(".es-name").value = s.name;
+  card.querySelector(".es-desc").value = s.description;
+  card.querySelector(".es-content").value = s.content;
+  card.querySelector(".es-cancel").onclick = refresh;
+  card.querySelector(".es-save").onclick = async () => {
+    const payload = {
+      slug: card.querySelector(".es-slug").value,
+      name: card.querySelector(".es-name").value,
+      description: card.querySelector(".es-desc").value,
+      content: card.querySelector(".es-content").value,
+    };
+    const r = andApprove
+      ? await call("/skills/" + encodeURIComponent(id) + "/approve", "POST", payload)
+      : await call("/skills/" + encodeURIComponent(id), "PATCH", payload);
+    if (r.ok) { toast(andApprove ? "Skill approved" : "Skill updated"); refresh(); }
+    else toast(r.error || "Save failed");
+  };
+}
+
+async function approveSkill(id) {
+  const r = await call("/skills/" + encodeURIComponent(id) + "/approve", "POST", {});
+  if (r.ok) { toast(r.replaced ? "Skill approved & replaced existing" : "Skill approved"); refresh(); }
+  else toast(r.error || "Approve failed");
+}
+
+async function rejectSkill(id) {
+  const r = await call("/skills/" + encodeURIComponent(id) + "/reject", "POST", {});
+  if (r.ok) { toast("Proposed skill rejected"); refresh(); }
+}
+
+async function deleteSkill(id) {
+  if (confirm("Delete this skill permanently?")) {
+    const r = await call("/skills/" + encodeURIComponent(id), "DELETE");
+    if (r.ok) { toast("Skill deleted"); refresh(); }
+  }
+}
 
 async function act(id, a, replace) { const r = await call("/memories/" + encodeURIComponent(id) + "/" + a + (replace ? "?supersede_similar=1" : ""), "POST"); if (r.ok) toast(replace ? "Approved; old memory superseded" : a + "d"); refresh(); }
 async function del(id) { if (confirm("Delete this memory?")) { await call("/memories/" + encodeURIComponent(id), "DELETE"); refresh(); } }

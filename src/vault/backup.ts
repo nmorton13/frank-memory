@@ -54,6 +54,8 @@ export async function backupVault(deps: BackupDeps, opts: { embeddings?: boolean
     sessions: all(`SELECT id, content, source, content_hash, status, created_at, digested_at FROM sessions ORDER BY created_at, id`),
     staged_candidates: all(`SELECT id, content, type, provenance, score, seen_count, session_id, content_hash, embedding, created_at, updated_at FROM staged_candidates ORDER BY created_at, id`)
       .map((s) => ({ ...s, embedding: withEmbeddings && s.embedding ? bufferToBase64(s.embedding) : null })),
+    skills: all(`SELECT id, slug, name, description, content, status, enabled, source_url, source, reason, created_at, updated_at FROM skills ORDER BY slug, updated_at`)
+      .map((s) => ({ ...s, enabled: Boolean(s.enabled) })),
   };
 }
 
@@ -73,20 +75,21 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
     return { ok: false, error: "backup contains invalid base64 embedding data" };
   }
   const count = (table: string) => deps.sql.exec(`SELECT COUNT(*) AS n FROM ${table}`).one().n as number;
-  if (!opts.replace && (count("memories") || count("exclusions") || count("batches")))
-    return { ok: false, not_empty: true, error: "This vault already has memories. Restoring replaces everything in it; download a backup of it first, then restore with replace." };
+  if (!opts.replace && (count("memories") || count("exclusions") || count("batches") || count("skills")))
+    return { ok: false, not_empty: true, error: "This vault already has data (memories or skills). Restoring replaces everything in it; download a backup of it first, then restore with replace." };
 
   const previous = deps.sql.exec(`SELECT id FROM memories`).toArray().map((r) => r.id as string);
   const reembed = memories.filter((m) => !m.embedding && m.status !== "rejected").length;
   const sessions = b.sessions ?? [];
   const staged = b.staged_candidates ?? [];
+  const skills = b.skills ?? [];
   const restored = {
     memories: memories.length, exclusions: b.exclusions.length, batches: b.batches.length, audit: b.audit.length,
-    guide_version: b.guide.version, sessions: sessions.length, staged_candidates: staged.length,
+    guide_version: b.guide.version, sessions: sessions.length, staged_candidates: staged.length, skills: skills.length,
   };
   try {
     deps.ctx.storage.transactionSync(() => {
-      for (const table of ["memories", "memory_tags", "exclusions", "batches", "guide_history", "audit", "jobs", "areas", "merge_checked", "sessions", "staged_candidates"]) deps.sql.exec(`DELETE FROM ${table}`);
+      for (const table of ["memories", "memory_tags", "exclusions", "batches", "guide_history", "audit", "jobs", "areas", "merge_checked", "sessions", "staged_candidates", "skills"]) deps.sql.exec(`DELETE FROM ${table}`);
       deps.sql.exec(`DELETE FROM settings WHERE key NOT IN (${LOCAL_SETTINGS.map(() => "?").join(",")})`, ...LOCAL_SETTINGS);
       for (const m of memories) {
         const tags = normalizeTagList(m.tags);
@@ -126,6 +129,11 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
         deps.sql.exec(`INSERT INTO staged_candidates(id, content, type, provenance, score, seen_count, session_id, content_hash, embedding, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           s.id, s.content, s.type, s.provenance, s.score, s.seen_count, s.session_id ?? null, s.content_hash,
           emb?.byteLength === EMBED_DIMS * 4 ? emb : null, s.created_at, s.updated_at);
+      }
+      for (const sk of skills) {
+        deps.sql.exec(`INSERT INTO skills(id, slug, name, description, content, status, enabled, source_url, source, reason, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          sk.id, sk.slug, sk.name, sk.description, sk.content, sk.status, sk.enabled ? 1 : 0,
+          sk.source_url ?? null, sk.source ?? null, sk.reason ?? null, sk.created_at, sk.updated_at);
       }
       deps.queueIndex([...previous, ...memories.map((m) => m.id)]);
       deps.audit("restore", null, actor, { from: b.exported_at, replaced: previous.length, ...restored, reembed });
