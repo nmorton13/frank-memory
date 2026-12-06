@@ -79,7 +79,7 @@ An explicit forget request authorizes removal within the scope {owner} named. Us
 - After writing, check the tool result (id and status). For important writes, recall the item back.
 - If the vault is unavailable or a write fails, show the unsaved memory in chat and say plainly that **it was not saved**.
 - Report only actions you actually completed. Say "proposed" when the status is proposed.
-- Before you finish a task, ask yourself whether another agent will need a durable result from it (a decision, a fact, or where a project now stands). If so, save it. Don't save leftover to-dos.
+- Before you finish a task—and right after a deploy, release, or major merge to main—ask yourself whether another agent will need a durable result from it (a decision, a fact, or where a project now stands). If an existing \`project\` memory became outdated during your work, supersede it (live deploy state isn't recoverable from git). Don't save leftover to-dos.
 
 ## 12. Skills
 - Approved skills in this vault are reusable workflows and playbooks curated by {owner}. Their catalog is appended below; call \`get_skill(slug)\` when a task matches (or call \`get_skill()\` with no slug to list them).
