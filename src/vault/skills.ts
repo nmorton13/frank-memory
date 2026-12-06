@@ -115,9 +115,11 @@ export function createSkill(
   const existing = hydrateSkill(deps.sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'active'`, v.slug).toArray()[0]);
   if (existing) {
     if (!input.replace) return { ok: false as const, error: `An active skill with slug "${v.slug}" already exists.` };
+    // Replacing keeps the owner's on/off choice unless the caller sets `enabled` explicitly.
+    const keepEnabled = input.enabled === undefined ? (existing.enabled ? 1 : 0) : enabled;
     deps.sql.exec(
       `UPDATE skills SET name = ?, description = ?, content = ?, enabled = ?, source_url = ?, source = ?, updated_at = ? WHERE id = ?`,
-      v.name, v.description, v.content, enabled, sourceUrl ?? existing.source_url, source, t, existing.id,
+      v.name, v.description, v.content, keepEnabled, sourceUrl ?? existing.source_url, source, t, existing.id,
     );
     deps.audit("skill_update", existing.id, actor, { slug: v.slug, replaced: true });
     return { ok: true as const, replaced: true, skill: getSkillById(deps.sql, existing.id)! };
@@ -229,7 +231,7 @@ export function approveSkill(
   const existing = hydrateSkill(deps.sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'active'`, v.slug).toArray()[0]);
   if (existing) {
     deps.sql.exec(
-      `UPDATE skills SET name = ?, description = ?, content = ?, enabled = 1, source_url = ?, source = ?, reason = NULL, updated_at = ? WHERE id = ?`,
+      `UPDATE skills SET name = ?, description = ?, content = ?, source_url = ?, source = ?, reason = NULL, updated_at = ? WHERE id = ?`,
       v.name, v.description, v.content, cur.source_url ?? existing.source_url, cur.source ?? existing.source, t, existing.id,
     );
     deps.sql.exec(`DELETE FROM skills WHERE id = ?`, id);

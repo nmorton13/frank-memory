@@ -168,6 +168,27 @@ describe("skills vault storage, proposal workflow, and backup", () => {
     expect(await vault.listActiveSkills()).toHaveLength(1);
   });
 
+  it("keeps a disabled skill disabled when it is replaced or an agent update is approved", async () => {
+    const { vault } = createVault();
+    const c = await vault.createSkill({ slug: "reframe", description: "v1", content: "v1 body" });
+    if (!c.ok) return;
+    await vault.updateSkill(c.skill.id, { enabled: false });
+
+    const replaced = await vault.createSkill({ slug: "reframe", description: "v2", content: "v2 body", replace: true });
+    expect(replaced.ok && replaced.skill.enabled).toBe(false);
+
+    const prop = await vault.proposeSkill({ slug: "reframe", description: "v3", content: "v3 body" }, "mcp:Pi");
+    if (!prop.ok) return;
+    const approved = await vault.approveSkill(prop.skill.id);
+    expect(approved.ok && approved.replaced).toBe(true);
+    expect(approved.ok && approved.skill.enabled).toBe(false);
+    expect(approved.ok && approved.skill.content).toBe("v3 body");
+
+    // An explicit enabled flag on replace still wins.
+    const on = await vault.createSkill({ slug: "reframe", description: "v4", content: "v4 body", enabled: true, replace: true });
+    expect(on.ok && on.skill.enabled).toBe(true);
+  });
+
   it("round-trips skills through full backup and restore", async () => {
     const { vault } = createVault();
     await vault.createSkill({
@@ -298,5 +319,35 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it("re-fetch by id updates the renamed skill in place, keeps it disabled, and leaves same-slug skills alone", async () => {
+    const w = createWorker();
+    const url = "https://github.com/cursor/plugins/blob/main/pstack/skills/reframe/SKILL.md";
+    // A different skill already owns the remote file's slug.
+    const other = await (await w.api("/skills", "POST", { slug: "reframe", description: "Unrelated", content: "Other body" })).json() as any;
+    // The imported skill was renamed to my-reframe and then disabled.
+    const mine = await (await w.api("/skills", "POST", { slug: "my-reframe", description: "Old", content: "Old body", source_url: url })).json() as any;
+    await w.api(`/skills/${mine.skill.id}`, "PATCH", { enabled: false });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("---\nname: reframe\ndescription: New desc\n---\n\n# Reframe\n\nNew body.", { status: 200 }),
+    );
+    try {
+      const res = await w.api("/skills/import-url", "POST", { url, save: true, id: mine.skill.id });
+      expect(res.status).toBe(200);
+      const data = await res.json() as any;
+      expect(data.ok).toBe(true);
+      expect(data.skill.id).toBe(mine.skill.id);
+      expect(data.skill.slug).toBe("my-reframe");
+      expect(data.skill.enabled).toBe(false);
+      expect(data.skill.content).toContain("New body.");
+      expect(data.skill.description).toBe("New desc");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    const all = await w.h.vault.listSkills();
+    expect(all.map((s) => s.slug).sort()).toEqual(["my-reframe", "reframe"]);
+    expect(all.find((s) => s.id === other.skill.id)?.content).toBe("Other body");
   });
 });

@@ -868,7 +868,7 @@ async function toggleSkill(id, enabled) {
 async function refetchSkill(id) {
   const s = skillCache[id];
   if (!s || !s.source_url) return;
-  const r = await call("/skills/import-url", "POST", { url: s.source_url, save: true, replace: true });
+  const r = await call("/skills/import-url", "POST", { url: s.source_url, save: true, id });
   if (r.ok) { toast("Skill updated from source URL"); refresh(); }
   else toast(r.error || "Re-fetch failed");
 }

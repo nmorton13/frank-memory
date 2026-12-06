@@ -199,6 +199,19 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
     }
     const parsed = parseSkillMarkdown(rawText, norm.fallbackSlug ?? undefined);
     if (!parsed.content) return json({ ok: false, error: "Fetched file was empty" }, 400);
+    // Re-fetch of an existing skill: update that row by id and keep its slug and enabled state,
+    // so a renamed skill is never duplicated and a different skill sharing the remote slug is never overwritten.
+    if (b.save && typeof b.id === "string" && b.id) {
+      const cur = await vault.getSkill(b.id);
+      if (!cur) return json({ ok: false, error: "skill not found" }, 404);
+      const updated = await vault.updateSkill(cur.id, {
+        name: parsed.name || cur.name,
+        description: parsed.description || cur.description,
+        content: parsed.content,
+        source_url: norm.sourceUrl,
+      }, "ui");
+      return json(updated, updated.ok ? 200 : 400);
+    }
     if (b.save) {
       const saved = await vault.createSkill({
         slug: parsed.slug ?? norm.fallbackSlug ?? undefined,
