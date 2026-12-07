@@ -1,9 +1,40 @@
-// Reading export (MD/JSON) and full-vault backup & transactional restore.
 import {
   Backup, BACKUP_FORMAT, BACKUP_VERSION, base64ToBuffer, bufferToBase64, contentHash, normalizeTagList, parseBackup, parseStoredTags, TYPE_ORDER,
 } from "../helpers";
 import { writeMemoryTags } from "./tagging";
 import { COLS, EMBED_DIMS, EMBED_MODEL, hydrateMemory, LOCAL_SETTINGS, Memory, now } from "./types";
+
+/** Owner rows a backup restores. A non-empty one of these refuses restore unless replace=1. */
+export const RESTORE_GUARDED_TABLES = [
+  "memories",
+  "exclusions",
+  "batches",
+  "areas",
+  "sessions",
+  "staged_candidates",
+  "skills",
+] as const;
+
+/**
+ * Wiped on restore, but a row here does not refuse restore.
+ * Derived queues and logs only. A content table belongs in RESTORE_GUARDED_TABLES.
+ */
+export const RESTORE_CLEARED_ONLY_TABLES = [
+  "memory_tags",
+  "guide_history",
+  "audit",
+  "jobs",
+  "merge_checked",
+] as const;
+
+/** Rewritten in place, or instance state that is not part of a vault backup. */
+export const RESTORE_KEPT_TABLES = [
+  "operating_guide",
+  "settings",
+  "revoked_grants",
+] as const;
+
+export const RESTORE_CLEARED_TABLES = [...RESTORE_GUARDED_TABLES, ...RESTORE_CLEARED_ONLY_TABLES] as const;
 
 export interface BackupDeps {
   sql: SqlStorage;
@@ -75,8 +106,8 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
     return { ok: false, error: "backup contains invalid base64 embedding data" };
   }
   const count = (table: string) => deps.sql.exec(`SELECT COUNT(*) AS n FROM ${table}`).one().n as number;
-  if (!opts.replace && (count("memories") || count("exclusions") || count("batches") || count("skills")))
-    return { ok: false, not_empty: true, error: "This vault already has data (memories or skills). Restoring replaces everything in it; download a backup of it first, then restore with replace." };
+  if (!opts.replace && RESTORE_GUARDED_TABLES.some((table) => count(table) > 0))
+    return { ok: false, not_empty: true, error: "This vault already has data. Restoring replaces everything in it; download a backup of it first, then restore with replace." };
 
   const previous = deps.sql.exec(`SELECT id FROM memories`).toArray().map((r) => r.id as string);
   const reembed = memories.filter((m) => !m.embedding && m.status !== "rejected").length;
@@ -89,7 +120,7 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
   };
   try {
     deps.ctx.storage.transactionSync(() => {
-      for (const table of ["memories", "memory_tags", "exclusions", "batches", "guide_history", "audit", "jobs", "areas", "merge_checked", "sessions", "staged_candidates", "skills"]) deps.sql.exec(`DELETE FROM ${table}`);
+      for (const table of RESTORE_CLEARED_TABLES) deps.sql.exec(`DELETE FROM ${table}`);
       deps.sql.exec(`DELETE FROM settings WHERE key NOT IN (${LOCAL_SETTINGS.map(() => "?").join(",")})`, ...LOCAL_SETTINGS);
       for (const m of memories) {
         const tags = normalizeTagList(m.tags);
