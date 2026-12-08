@@ -429,7 +429,8 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
     await dst.vault.createSkill({ slug: "only-skill", description: "Desc", content: "Body" });
     const res = await dst.vault.restore(bak);
     expect(res).toMatchObject({ ok: false, not_empty: true });
-    expect((res as any).error).toContain("memories or skills");
+    expect((res as { error?: string }).error).toMatch(/already has data/);
+    expect(await dst.vault.listSkills()).toHaveLength(1);
   });
 
   it("purges expired rejected skills during cleanup while keeping active, proposed, and recent rejected ones", async () => {
