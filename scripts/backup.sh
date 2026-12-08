@@ -42,5 +42,5 @@ PY
 F="$OUT/frank-memory-backup-$(date -u +%Y-%m-%dT%H%M%SZ).json"
 mv "$P" "$F"
 trap - EXIT
-# Print the absolute path alone on the last line so callers (e.g. the backup workflow) can find it.
+# The last line reports the saved file's absolute path, for callers (e.g. the backup workflow) to pick up.
 echo "saved $F"

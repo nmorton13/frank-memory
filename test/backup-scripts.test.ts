@@ -178,29 +178,56 @@ describe("backup script (download and validation)", () => {
 });
 
 describe("prune script", () => {
-  const old = new Date(Date.now() - 40 * 24 * 3600 * 3600);
+  const day = 24 * 3600 * 3600;
+  const stamp = (d: Date) => `${d.toISOString().slice(0, 19).replace(/:/g, "")}Z`;
+  const backupName = (d: Date, ext = ".json") => `frank-memory-backup-${stamp(d)}${ext}`;
 
-  const seed = (dir: string) => {
-    for (const [f, age] of [
-      ["frank-memory-backup-2020-01-01T000000Z.json", true],
-      ["frank-memory-backup-2020-01-01T000001Z.json.gz", true],
-      ["frank-memory-backup-2020-01-01T000002Z.json.enc", true],
-    ] as const) {
-      writeFileSync(join(dir, f), "{}");
-      if (age) utimesSync(join(dir, f), old, old);
-    }
-    writeFileSync(join(dir, "frank-memory-backup-2999-01-01T000000Z.json"), "{}");
-    writeFileSync(join(dir, "important-notes.md"), "keep me");
-  };
-
-  it("removes only backups older than the window, and keeps the newest and unrelated files", async () => {
+  it("deletes backups whose filename timestamp is past the window, even when the mtime is fresh", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fm-prune-"));
     try {
-      seed(dir);
+      // Every file here has an mtime of now, like a fresh clone: only the filename timestamp tells
+      // old backups from new ones, so an mtime-based prune would wrongly keep all of them.
+      const old = new Date(Date.now() - 40 * day);
+      for (const ext of [".json", ".json.gz", ".json.enc"]) writeFileSync(join(dir, backupName(old, ext)), "{}");
+      const fresh = backupName(new Date());
+      writeFileSync(join(dir, fresh), "{}");
+      writeFileSync(join(dir, "important-notes.md"), "keep me");
       const r = await run(pruneScript, [dir, "30"]);
       expect(r.status, r.stderr).toBe(0);
       expect(r.stdout).toMatch(/removed 3 file\(s\) older than 30 day\(s\)/);
-      expect(readdirSync(dir).sort()).toEqual(["frank-memory-backup-2999-01-01T000000Z.json", "important-notes.md"]);
+      expect(readdirSync(dir).sort()).toEqual([fresh, "important-notes.md"].sort());
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps backups whose filename timestamp is inside the window, even with an old mtime", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-prune-"));
+    try {
+      const fresh = backupName(new Date());
+      writeFileSync(join(dir, fresh), "{}");
+      utimesSync(join(dir, fresh), new Date(Date.now() - 40 * day), new Date(Date.now() - 40 * day));
+      const r = await run(pruneScript, [dir, "30"]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toMatch(/removed 0 file\(s\)/);
+      expect(existsSync(join(dir, fresh))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("never touches files that are not backups", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-prune-"));
+    try {
+      const old = new Date(Date.now() - 40 * day);
+      for (const f of ["important-notes.md", "frank-memory-backup-notes.txt", "backup-2020-01-01.json"]) {
+        writeFileSync(join(dir, f), "keep me");
+        utimesSync(join(dir, f), old, old);
+      }
+      const r = await run(pruneScript, [dir, "30"]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toMatch(/removed 0 file\(s\)/);
+      expect(readdirSync(dir).sort()).toEqual(["backup-2020-01-01.json", "frank-memory-backup-notes.txt", "important-notes.md"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -209,13 +236,13 @@ describe("prune script", () => {
   it("leaves files inside subdirectories alone", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fm-prune-"));
     try {
-      seed(dir);
+      const old = new Date(Date.now() - 40 * day);
       mkdirSync(join(dir, "nested"));
-      writeFileSync(join(dir, "nested", "frank-memory-backup-2020-01-01T000000Z.json"), "{}");
-      utimesSync(join(dir, "nested", "frank-memory-backup-2020-01-01T000000Z.json"), old, old);
+      writeFileSync(join(dir, "nested", backupName(old)), "{}");
       const r = await run(pruneScript, [dir, "30"]);
-      expect(r.status).toBe(0);
-      expect(existsSync(join(dir, "nested", "frank-memory-backup-2020-01-01T000000Z.json"))).toBe(true);
+      expect(r.status, r.stderr).toBe(0);
+      expect(existsSync(join(dir, "nested", backupName(old)))).toBe(true);
+      expect(r.stdout).toMatch(/removed 0 file\(s\)/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

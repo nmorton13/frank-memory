@@ -82,9 +82,12 @@ jobs:
           fi
 
       - uses: actions/checkout@34e114876b0b11c390a154dd6e7d824f4e2b1055 # v4.3.1
+        if: steps.secrets.outputs.enabled == 'true'
 
       - name: Download and validate the backup
         if: steps.secrets.outputs.enabled == 'true'
+        env:
+          FM_INCLUDE_EMBEDDINGS: ${{ github.event.inputs.include_embeddings || '1' }}
         run: |
           set -euo pipefail
           umask 077
