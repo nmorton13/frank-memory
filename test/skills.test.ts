@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { fetchSkillUrl, findSkillMatch, MAX_SKILL_FETCH_BYTES, normalizeSkillSlug, normalizeSkillSourceUrl, parseSkillMarkdown } from "../src/helpers";
+import { assertOk } from "./support/assert-ok";
 import { createVault } from "./support/vault-harness";
 import { createWorker } from "./support/worker-harness";
 
@@ -88,8 +89,7 @@ describe("skills vault storage, proposal workflow, and backup", () => {
       description: "Map vague ideas to expert vocabulary",
       content: "## Step 1\nRead raw artifacts first.",
     });
-    expect(created.ok).toBe(true);
-    if (!created.ok) return;
+    assertOk(created);
     expect(created.skill.status).toBe("active");
     expect(created.skill.enabled).toBe(true);
 
@@ -124,18 +124,15 @@ describe("skills vault storage, proposal workflow, and backup", () => {
       content: "## Pass 1\nSharpen thesis.",
       reason: "Emerged during our newsletter editing session",
     }, "mcp:Claude");
-    expect(prop.ok).toBe(true);
-    if (!prop.ok) return;
+    assertOk(prop);
     expect(prop.status).toBe("proposed");
-    // Must not appear in active skills until approved
     expect(await vault.listActiveSkills()).toHaveLength(0);
     const settings = await vault.getSettings();
     expect(settings.proposed_skills).toBe(1);
     expect(settings.active_skills).toBe(0);
 
     const approved = await vault.approveSkill(prop.skill.id, { description: "Edited description" });
-    expect(approved.ok).toBe(true);
-    if (!approved.ok) return;
+    assertOk(approved);
     expect(approved.replaced).toBe(false);
     expect(approved.skill.status).toBe("active");
     expect(approved.skill.description).toBe("Edited description");
@@ -151,8 +148,7 @@ describe("skills vault storage, proposal workflow, and backup", () => {
     const prop = await vault.proposeSkill({
       slug: "reframe", name: "Reframe", description: "v2 desc", content: "v2 body", reason: "Added analogies step",
     }, "mcp:Codex");
-    expect(prop.ok).toBe(true);
-    if (!prop.ok) return;
+    assertOk(prop);
     expect(prop.updates_active).toBe(true);
 
     const proposedList = await vault.listSkills({ status: "proposed" });
@@ -160,8 +156,7 @@ describe("skills vault storage, proposal workflow, and backup", () => {
     expect(proposedList[0].existing_active?.description).toBe("v1 desc");
 
     const approved = await vault.approveSkill(prop.skill.id);
-    expect(approved.ok).toBe(true);
-    if (!approved.ok) return;
+    assertOk(approved);
     expect(approved.replaced).toBe(true);
     expect(approved.skill.content).toBe("v2 body");
     expect(await vault.listSkills({ status: "proposed" })).toHaveLength(0);
@@ -171,22 +166,24 @@ describe("skills vault storage, proposal workflow, and backup", () => {
   it("keeps a disabled skill disabled when it is replaced or an agent update is approved", async () => {
     const { vault } = createVault();
     const c = await vault.createSkill({ slug: "reframe", description: "v1", content: "v1 body" });
-    if (!c.ok) return;
+    assertOk(c);
     await vault.updateSkill(c.skill.id, { enabled: false });
 
     const replaced = await vault.createSkill({ slug: "reframe", description: "v2", content: "v2 body", replace: true });
-    expect(replaced.ok && replaced.skill.enabled).toBe(false);
+    assertOk(replaced);
+    expect(replaced.skill.enabled).toBe(false);
 
     const prop = await vault.proposeSkill({ slug: "reframe", description: "v3", content: "v3 body" }, "mcp:Pi");
-    if (!prop.ok) return;
+    assertOk(prop);
     const approved = await vault.approveSkill(prop.skill.id);
-    expect(approved.ok && approved.replaced).toBe(true);
-    expect(approved.ok && approved.skill.enabled).toBe(false);
-    expect(approved.ok && approved.skill.content).toBe("v3 body");
+    assertOk(approved);
+    expect(approved.replaced).toBe(true);
+    expect(approved.skill.enabled).toBe(false);
+    expect(approved.skill.content).toBe("v3 body");
 
-    // An explicit enabled flag on replace still wins.
     const on = await vault.createSkill({ slug: "reframe", description: "v4", content: "v4 body", enabled: true, replace: true });
-    expect(on.ok && on.skill.enabled).toBe(true);
+    assertOk(on);
+    expect(on.skill.enabled).toBe(true);
   });
 
   it("round-trips skills through full backup and restore", async () => {
