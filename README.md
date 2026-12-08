@@ -75,6 +75,37 @@ Active and proposed memories are never removed. **Clean up now** runs it immedia
 
 Keep backups outside Cloudflare. `scripts/backup.sh` downloads one with an Access service token (setup step 4 above) and checks it is complete: `FM_URL=… CF_ACCESS_CLIENT_ID=… CF_ACCESS_CLIENT_SECRET=… scripts/backup.sh ~/backups`. Cloudflare's 30-day SQLite point-in-time recovery is a second line of defense, but it doesn't cover Vectorize or the OAuth KV.
 
+### Automated off-Cloudflare backups
+A scheduled GitHub Actions workflow does this for you daily: `.github/workflows/backup.yml` downloads a full backup with `scripts/backup.sh`, compresses it (or encrypts it with `BACKUP_PASSPHRASE` if you set that secret), pushes it to a **private** repository outside Cloudflare, and deletes files past the retention window. Backups are never uploaded as workflow artifacts, and the workflow skips with a notice when any secret is missing, so it stays quiet on forks.
+
+To enable it:
+1. Create a **private** repository for the backups, e.g. `your-user/frank-memory-backups` (never public; it holds the entire vault).
+2. Create a fine-grained PAT scoped to *only* that repository with **Contents: Read and write**.
+3. In this repository, add these under **Settings → Secrets and variables → Actions**:
+
+   | Secret | |
+   |---|---|
+   | `FM_URL` | Vault origin, e.g. `https://memory.example.com` |
+   | `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | Access service token for `/api/*` (setup step 4 above) |
+   | `BACKUP_REPO` | `your-user/frank-memory-backups` |
+   | `BACKUP_REPO_TOKEN` | The fine-grained PAT from step 2 |
+   | `BACKUP_PASSPHRASE` (optional) | If set, backups are encrypted with `openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt` before upload |
+
+4. (Optional) Set a repository **variable** `BACKUP_RETENTION_DAYS` (default 30), or pass `retention_days` on a manual run, to change how long backups are kept in `BACKUP_REPO`.
+5. Run **Actions → Off-Cloudflare backup → Run workflow** once to verify the first backup lands.
+
+To restore on a new machine, download the file from `BACKUP_REPO`, then decrypt or decompress it before using **Restore from file** (or `POST /api/restore`):
+
+```bash
+# gzip (default):
+gunzip -c frank-memory-backup-<timestamp>.json.gz > frank-memory-backup-<timestamp>.json
+
+# encrypted (if you set BACKUP_PASSPHRASE):
+export BACKUP_PASSPHRASE='…'
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BACKUP_PASSPHRASE \
+  -in frank-memory-backup-<timestamp>.json.enc -out frank-memory-backup-<timestamp>.json
+```
+
 ## Imports and duplicates
 Imports (`bulk_remember`, `POST /api/bulk`, UI paste) go in under one undoable `batch_id`. Importing the same memories from several agents is expected, so each item is checked in turn:
 1. **Exact duplicates** (ignoring case and whitespace), **forgotten** items, and **secret-like** items are skipped.
@@ -182,7 +213,7 @@ Connect an app (for example `claude mcp add …` then `/mcp` → Authenticate), 
 `GET /api/health` (`?strict=1`) · `GET/PUT /api/guide` · `GET /api/guide/default` · `GET /api/guide/versions/:version` · `GET/PUT /api/settings` · `GET /api/doctor` · `POST /api/doctor/repair` · `POST /api/cleanup` · `GET/POST /api/memories` (`?area=`, `general` for no area, `?tag=`, `?conflicts=1`, `?flagged=1`, `?stale=1`) · `PATCH/DELETE /api/memories/:id` · `GET /api/memories/:id/history` · `POST /api/memories/:id/{approve,reject,forget,touch,evergreen,outcome,conflict}` (`approve?supersede_similar=1` replaces the similar memory) · `POST /api/memories/:id/area` · `GET/POST /api/sessions` · `GET /api/staged` · `POST /api/staged/:id/promote` · `GET /api/recall?q=` (`&area=`, `&complete=1` for agent-style results, `&explain=1` for score/token breakdown) · `GET /api/areas` · `POST /api/areas/:name/{merge,summarize,unblock}` · `DELETE /api/areas/:name` · `POST /api/areas/undo-run` · `GET /api/merges` · `POST /api/merges/undo` (`{id}`) · `GET/POST /api/skills` (`?status=`, `?enabled=1`) · `POST /api/skills/import-url` · `PATCH/DELETE /api/skills/:id` · `POST /api/skills/:id/{approve,reject}` · `POST /api/bulk` · `GET /api/batches` · `POST /api/batches/:id/undo` · `GET /api/exclusions` · `DELETE /api/exclusions/:id` · `GET /api/audit` · `GET /api/export?format=md|json` · `GET /api/backup` · `POST /api/restore?replace=1` · `POST /api/reindex?reembed=1` · `GET /api/oauth/grants` · `DELETE /api/oauth/grants/:id` · `GET /api/oauth/clients` · `DELETE /api/oauth/clients/:id` · `GET /health` and `GET /connect` (public).
 
 ## Scripts
-`npm run dev` · `npm run deploy` · `npm run deploy:dry` · `npm run typecheck` · `npm test` (includes `test/stress.test.ts`, which grows one vault to ~840 memories through MCP and checks imports, background labeling and merging costs, recall budgets and restore step by step; run it alone with `npm run test:stress`) · `scripts/fm.mjs` (thin zero-dep `--json` CLI for `recall`, `remember`, `session -`, `doctor` using `FM_URL` + Access service token) · `scripts/claude-session-hook.sh` (optional async, fail-open Claude Code `SessionEnd` hook piping stripped transcripts to `fm session -`) · `scripts/backup.sh` (download a backup with an Access service token) · `scripts/doctor.sh`
+`npm run dev` · `npm run deploy` · `npm run deploy:dry` · `npm run typecheck` · `npm test` (includes `test/stress.test.ts`, which grows one vault to ~840 memories through MCP and checks imports, background labeling and merging costs, recall budgets and restore step by step; run it alone with `npm run test:stress`) · `scripts/fm.mjs` (thin zero-dep `--json` CLI for `recall`, `remember`, `session -`, `doctor` using `FM_URL` + Access service token) · `scripts/claude-session-hook.sh` (optional async, fail-open Claude Code `SessionEnd` hook piping stripped transcripts to `fm session -`) · `scripts/backup.sh` (download a verified backup with an Access service token; `FM_INCLUDE_EMBEDDINGS=0` omits embeddings) · `scripts/prune-backups.sh` (delete backup files past a retention window in a backup directory) · `scripts/doctor.sh`
 
 ## Notes / future
 - `MemoryVault.alarm()` works through a unified `jobs` table (`index`, `area`, `merge`, `tag`, `session_digest`) with exponential backoff: retrying queued index jobs, background area labeling (10 per run, max 5 attempts), repeat merge checks (5 per run; each waits until embedded and area-labeled, up to a day), cross-area entity tagging (10 per run, excluding `OWNER_NAME`, once area labeling settles), session digest (3 per run, once area labeling settles), living area summaries, and the daily history cleanup.
