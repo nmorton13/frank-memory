@@ -13,8 +13,12 @@ set -euo pipefail
 DIR=${1:?usage: prune-backups.sh <dir> [retention-days]}
 DAYS=${2:-30}
 case "$DAYS" in
-  ''|*[!0-9]*) echo "prune-backups: retention-days must be a non-negative integer, got: '$DAYS'" >&2; exit 2 ;;
+  ''|*[!0-9]*) echo "prune-backups: retention-days must be a positive integer (>= 1), got: '$DAYS'" >&2; exit 2 ;;
 esac
+if [ "$DAYS" -lt 1 ]; then
+  echo "prune-backups: retention-days must be at least 1, got: '$DAYS'" >&2
+  exit 2
+fi
 if [ ! -d "$DIR" ]; then
   echo "prune-backups: not a directory: $DIR" >&2
   exit 2

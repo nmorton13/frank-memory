@@ -1,6 +1,7 @@
-// Tests for the off-Cloudflare backup tooling: scripts/backup.sh (download + validation) and
-// scripts/prune-backups.sh (retention window). They run the real scripts against a mock vault
-// server, so nothing here touches a real deployment.
+// Tests for the off-Cloudflare backup tooling: scripts/backup.sh (download + validation),
+// scripts/push-backup.sh (privacy check + push + prune), and scripts/prune-backups.sh (retention).
+// They run the real scripts against a mock HTTP server and local bare git repos, so nothing here
+// touches a real deployment.
 import { spawn, spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
@@ -11,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 const root = new URL("..", import.meta.url).pathname;
 const backupScript = join(root, "scripts/backup.sh");
 const pruneScript = join(root, "scripts/prune-backups.sh");
+const pushScript = join(root, "scripts/push-backup.sh");
 
 // Async spawn, not spawnSync: the mock server lives in this process, and a synchronous
 // child would block the event loop the server needs in order to answer.
@@ -44,13 +46,29 @@ let mode: "json" | "html" = "json";
 
 beforeAll(async () => {
   server = createServer((req, res) => {
-    requested.push({ url: req.url ?? "", headers: req.headers });
-    if (mode === "html" || (req.url ?? "").startsWith("/not-json")) {
+    const url = req.url ?? "";
+    requested.push({ url, headers: req.headers });
+    if (url.startsWith("/repos/")) {
+      if (url === "/repos/owner/private-backups") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ full_name: "owner/private-backups", private: true }));
+        return;
+      }
+      if (url === "/repos/owner/public-backups") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ full_name: "owner/public-backups", private: false }));
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "Not Found" }));
+      return;
+    }
+    if (mode === "html" || url.startsWith("/not-json")) {
       res.writeHead(200, { "content-type": "text/html" });
       res.end("<html><title>Access</title><p>Authentication required</p></html>");
       return;
     }
-    if ((req.url ?? "").includes("denied")) {
+    if (url.includes("denied")) {
       res.writeHead(401, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "bad token" }));
       return;
@@ -69,7 +87,7 @@ afterAll(() => {
 
 describe("backup scripts (bash syntax)", () => {
   it("pass bash -n", () => {
-    for (const script of [backupScript, pruneScript]) {
+    for (const script of [backupScript, pruneScript, pushScript]) {
       const r = spawnSync("bash", ["-n", script], { encoding: "utf8" });
       expect(r.status, `${script}: ${r.stderr}`).toBe(0);
     }
@@ -178,7 +196,7 @@ describe("backup script (download and validation)", () => {
 });
 
 describe("prune script", () => {
-  const day = 24 * 3600 * 3600;
+  const day = 24 * 3600 * 1000;
   const stamp = (d: Date) => `${d.toISOString().slice(0, 19).replace(/:/g, "")}Z`;
   const backupName = (d: Date, ext = ".json") => `frank-memory-backup-${stamp(d)}${ext}`;
 
@@ -253,7 +271,21 @@ describe("prune script", () => {
     try {
       const r = await run(pruneScript, [dir, "abc"]);
       expect(r.status).toBe(2);
-      expect(r.stderr).toMatch(/non-negative integer/);
+      expect(r.stderr).toMatch(/positive integer/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a retention window of 0 so the newly created backup is never deleted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-prune-"));
+    try {
+      const fresh = backupName(new Date());
+      writeFileSync(join(dir, fresh), "{}");
+      const r = await run(pruneScript, [dir, "0"]);
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/at least 1/);
+      expect(existsSync(join(dir, fresh))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -271,6 +303,133 @@ describe("prune script", () => {
       const r = await run(pruneScript, [dir, "30"]);
       expect(r.status).toBe(0);
       expect(r.stdout).toMatch(/removed 0 file\(s\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("push script", () => {
+  const day = 24 * 3600 * 1000;
+  const stamp = (d: Date) => `${d.toISOString().slice(0, 19).replace(/:/g, "")}Z`;
+  const backupName = (d: Date, ext = ".json.gz") => `frank-memory-backup-${stamp(d)}${ext}`;
+
+  const git = (args: string[]) => {
+    const r = spawnSync("git", args, { encoding: "utf8" });
+    expect(r.status, `git ${args.join(" ")}: ${r.stderr}`).toBe(0);
+    return r.stdout;
+  };
+
+  it("refuses to push to the same repository as GITHUB_REPOSITORY (case-insensitive)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-push-"));
+    try {
+      const file = join(dir, backupName(new Date()));
+      writeFileSync(file, "gz");
+      const r = await run(pushScript, [file, "Owner/Frank-Memory", "30"], {
+        BACKUP_REPO_TOKEN: "ghp_test_token",
+        GITHUB_REPOSITORY: "owner/frank-memory",
+        BACKUP_API_BASE: baseUrl,
+      });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toMatch(/refusing to push backups to the current repository/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to push when the target repository is public", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-push-"));
+    try {
+      const file = join(dir, backupName(new Date()));
+      writeFileSync(file, "gz");
+      const r = await run(pushScript, [file, "owner/public-backups", "30"], {
+        BACKUP_REPO_TOKEN: "ghp_test_token",
+        BACKUP_API_BASE: baseUrl,
+      });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toMatch(/not private/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when the GitHub API privacy check fails", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-push-"));
+    try {
+      const file = join(dir, backupName(new Date()));
+      writeFileSync(file, "gz");
+      const r = await run(pushScript, [file, "owner/missing-repo", "30"], {
+        BACKUP_REPO_TOKEN: "ghp_test_token",
+        BACKUP_API_BASE: baseUrl,
+      });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toMatch(/failed to verify privacy/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("pushes the new backup to a local bare repo, prunes old ones, and never prints the token", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-push-"));
+    try {
+      const bare = join(dir, "remote.git");
+      const seed = join(dir, "seed");
+      git(["init", "--bare", bare]);
+      git(["clone", bare, seed]);
+      mkdirSync(join(seed, "backups"), { recursive: true });
+      const oldName = backupName(new Date(Date.now() - 40 * day));
+      writeFileSync(join(seed, "backups", oldName), "old-backup");
+      git(["-C", seed, "add", "backups"]);
+      git(["-C", seed, "-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-m", "seed old backup"]);
+      git(["-C", seed, "push", "origin", "HEAD"]);
+
+      const freshName = backupName(new Date());
+      const freshPath = join(dir, freshName);
+      writeFileSync(freshPath, "new-backup");
+
+      const r = await run(pushScript, [freshPath, "owner/private-backups", "30"], {
+        BACKUP_REPO_TOKEN: "ghp_super_secret_token",
+        BACKUP_API_BASE: baseUrl,
+        BACKUP_REMOTE_URL: bare,
+      });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toContain(`pushed ${freshName} to owner/private-backups`);
+      expect(r.stdout + r.stderr).not.toContain("ghp_super_secret_token");
+
+      const tree = git(["-C", bare, "ls-tree", "-r", "--name-only", "HEAD"]).trim().split("\n");
+      expect(tree).toEqual([`backups/${freshName}`]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects retention 0 without deleting existing backups from the remote repo", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-push-"));
+    try {
+      const bare = join(dir, "remote.git");
+      const seed = join(dir, "seed");
+      git(["init", "--bare", bare]);
+      git(["clone", bare, seed]);
+      mkdirSync(join(seed, "backups"), { recursive: true });
+      const existingName = backupName(new Date(Date.now() - 5 * day));
+      writeFileSync(join(seed, "backups", existingName), "keep-backup");
+      git(["-C", seed, "add", "backups"]);
+      git(["-C", seed, "-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-m", "seed backup"]);
+      git(["-C", seed, "push", "origin", "HEAD"]);
+
+      const freshPath = join(dir, backupName(new Date()));
+      writeFileSync(freshPath, "new-backup");
+
+      const r = await run(pushScript, [freshPath, "owner/private-backups", "0"], {
+        BACKUP_REPO_TOKEN: "ghp_test_token",
+        BACKUP_API_BASE: baseUrl,
+        BACKUP_REMOTE_URL: bare,
+      });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/at least 1/);
+
+      const tree = git(["-C", bare, "ls-tree", "-r", "--name-only", "HEAD"]).trim().split("\n");
+      expect(tree).toEqual([`backups/${existingName}`]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

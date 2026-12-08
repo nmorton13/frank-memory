@@ -1,26 +1,27 @@
 name: Off-Cloudflare backup
 
 # Downloads a full backup from the vault with scripts/backup.sh, compresses or encrypts it,
-# and pushes it to a PRIVATE repository outside Cloudflare, then prunes files past the
-# retention window. Backups contain the entire private memory vault, so:
+# verifies the target repository is private and separate, pushes it with scripts/push-backup.sh,
+# and prunes files past the retention window. Backups contain the entire private memory vault, so:
 #   - they are never uploaded as workflow artifacts (this workflow has no artifact upload step)
-#   - they are never committed to this repository (the staging and working directories are removed on exit)
-#   - the target repository must be private and separate from this one
+#   - they are never committed to this repository (staging/work dirs are removed on exit)
+#   - the target repository must be private and separate (verified via the GitHub API before push)
 #
+# Required repository variable (opt-in gate):
+#   - BACKUP_ENABLED:           set to "true" to enable the workflow. When unset or not "true"
+#                               (for example on forks or before setup), the run logs a notice and
+#                               skips cleanly. Once set to "true", any missing secret fails the run.
 # Required repository secrets:
-#   - FM_URL:                  vault origin, e.g. https://memory.example.com
-#   - CF_ACCESS_CLIENT_ID:     Access service token client ID (see README, "Sign-in (Cloudflare Access)")
-#   - CF_ACCESS_CLIENT_SECRET: Access service token secret
+#   - FM_URL:                   vault origin, e.g. https://memory.example.com
+#   - CF_ACCESS_CLIENT_ID:      Access service token client ID (see README, "Sign-in (Cloudflare Access)")
+#   - CF_ACCESS_CLIENT_SECRET:  Access service token secret
 #   - BACKUP_REPO:              private repo that receives the backups, e.g. your-user/frank-memory-backups
 #   - BACKUP_REPO_TOKEN:        PAT on BACKUP_REPO with contents:write (fine-grained, scoped to that repo only)
 # Optional secrets:
 #   - BACKUP_PASSPHRASE:        if set, the backup file is encrypted with it (openssl AES-256-CBC, PBKDF2)
 # Optional configuration:
 #   - BACKUP_RETENTION_DAYS (repository variable, or the "retention_days" input on a manual run;
-#     default 30): backups older than this are deleted from BACKUP_REPO
-#
-# The workflow fails closed: it only runs when all required secrets are present, and it
-# skips with a notice when they are not (for example on a fork, or before setup).
+#     default 30, minimum 1): backups older than this are deleted from BACKUP_REPO
 
 on:
   schedule:
@@ -28,11 +29,11 @@ on:
   workflow_dispatch:
     inputs:
       retention_days:
-        description: "Days to keep backups in the backup repository (empty uses the default of 30)"
+        description: "Days to keep backups in the backup repository (minimum 1; empty uses default 30)"
         type: string
         default: ""
       include_embeddings:
-        description: "Leave embeddings out of the backup (smaller file; they are recomputed on restore)"
+        description: "Include embeddings in the backup (1 = include, 0 = omit for a smaller file; recomputed on restore)"
         type: choice
         default: "1"
         options:
@@ -59,33 +60,37 @@ jobs:
       BACKUP_REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
       BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
     steps:
-      - name: Check configured secrets
-        id: secrets
+      - name: Check backup configuration
+        id: config
+        env:
+          BACKUP_ENABLED: ${{ vars.BACKUP_ENABLED }}
         run: |
+          if [ "${BACKUP_ENABLED:-}" != "true" ]; then
+            echo "Off-Cloudflare backup is disabled (set repository variable BACKUP_ENABLED=true to enable)."
+            echo "Skipping this run; no vault content was downloaded or uploaded."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           missing=0
           for name in FM_URL CF_ACCESS_CLIENT_ID CF_ACCESS_CLIENT_SECRET BACKUP_REPO BACKUP_REPO_TOKEN; do
             if [ -z "${!name:-}" ]; then
-              echo "required secret is not set: $name"
+              echo "error: BACKUP_ENABLED=true but required secret is not set: $name" >&2
               missing=1
             fi
           done
           if [ "$missing" = "1" ]; then
-            echo
-            echo "Configure the five required secrets (FM_URL, CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET, BACKUP_REPO, BACKUP_REPO_TOKEN) to enable"
-            echo "the off-Cloudflare backup. See README.md, 'Backup and restore' > 'Automated off-Cloudflare backups', and the setup notes in"
-            echo "scripts/backup.sh for the Cloudflare Access service token."
-            echo "Skipping this run; no vault content was downloaded or uploaded."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "All required secrets are set."
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Failing so a broken backup configuration does not go unnoticed." >&2
+            exit 1
           fi
+          echo "Backup is enabled and all required secrets are set."
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@34e114876b0b11c390a154dd6e7d824f4e2b1055 # v4.3.1
-        if: steps.secrets.outputs.enabled == 'true'
+        if: steps.config.outputs.enabled == 'true'
 
       - name: Download and validate the backup
-        if: steps.secrets.outputs.enabled == 'true'
+        if: steps.config.outputs.enabled == 'true'
         env:
           FM_INCLUDE_EMBEDDINGS: ${{ github.event.inputs.include_embeddings || '1' }}
         run: |
@@ -101,7 +106,7 @@ jobs:
           echo "downloaded and validated $(basename "$file") ($(wc -c < "$file") bytes)"
 
       - name: Compress or encrypt the backup
-        if: steps.secrets.outputs.enabled == 'true'
+        if: steps.config.outputs.enabled == 'true'
         run: |
           set -euo pipefail
           umask 077
@@ -125,56 +130,13 @@ jobs:
           fi
 
       - name: Push to the private backup repository
-        if: steps.secrets.outputs.enabled == 'true'
+        if: steps.config.outputs.enabled == 'true'
         env:
           BACKUP_RETENTION_DAYS: ${{ github.event.inputs.retention_days || vars.BACKUP_RETENTION_DAYS || '30' }}
         run: |
           set -euo pipefail
           umask 077
-          case "$BACKUP_REPO" in
-            */*) ;;
-            *) echo "BACKUP_REPO must be in owner/repo form" >&2; exit 2 ;;
-          esac
-
-          # The token is passed to git only through an ephemeral askpass script, so it never
-          # appears in the remote URL or in the process list.
-          ASKPASS=$(mktemp "${RUNNER_TEMP}/git-askpass.XXXXXX")
-          chmod 700 "$ASKPASS"
-          cat > "$ASKPASS" <<'EOF'
-          #!/bin/sh
-          case "$1" in
-            *Username*) printf '%s\n' "x-access-token" ;;
-            *Password*) printf '%s\n' "$BACKUP_REPO_TOKEN" ;;
-          esac
-          EOF
-          export GIT_ASKPASS="$ASKPASS"
-          export GIT_TERMINAL_PROMPT=0
-
-          WORK=$(mktemp -d "${RUNNER_TEMP}/frank-memory-push.XXXXXX")
-          cleanup () { rm -f "$ASKPASS"; rm -rf "$WORK"; }
-          trap cleanup EXIT
-
-          git -c credential.helper= clone --depth 1 "https://github.com/${BACKUP_REPO}" "$WORK/repo"
-          mkdir -p "$WORK/repo/backups"
-
-          # Only the new file is added; a name that already exists means this run repeated.
-          cp "${BACKUP_FILE:?backup file missing}" "$WORK/repo/backups/"
-          base=$(basename "$BACKUP_FILE")
-          # Prune backup files older than the retention window, without touching anything else.
-          scripts/prune-backups.sh "$WORK/repo/backups" "$BACKUP_RETENTION_DAYS"
-
-          cd "$WORK/repo"
-          if [ -n "$(git status --porcelain -- backups)" ]; then
-            git add -- backups
-            git -c user.name="frank-memory backup" -c user.email="backup@localhost" \
-              commit -m "backup: $base (${BACKUP_RETENTION_DAYS}d retention)
-          
-          Automated by .github/workflows/backup.yml."
-            git push origin HEAD
-            echo "pushed $base to ${BACKUP_REPO}"
-          else
-            echo "no new backup file to push"
-          fi
+          scripts/push-backup.sh "${BACKUP_FILE:?backup file missing}" "$BACKUP_REPO" "$BACKUP_RETENTION_DAYS"
 
       - name: Clean up the staging and working directories
         if: always()
@@ -183,5 +145,5 @@ jobs:
           if [ -n "${BACKUP_FILE:-}" ]; then rm -f "$BACKUP_FILE"; fi
           if [ -n "${STAGE_DIR:-}" ]; then rm -rf "$STAGE_DIR"; fi
           find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 \
-            \( -name 'frank-memory-backup.*' -o -name 'frank-memory-push.*' -o -name 'git-askpass.*' \) \
+            \( -name 'frank-memory-backup.*' -o -name 'frank-memory-push.*' -o -name 'frank-memory-meta.*' -o -name 'git-askpass.*' \) \
             -exec rm -rf {} + 2>/dev/null || true
