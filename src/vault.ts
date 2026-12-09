@@ -8,23 +8,24 @@ import {
   qualityPrompt, Retention, RETENTION_DEFAULTS, RETENTION_KEYS, retentionCutoff, sha256Hex, withTimeout,
 } from "./helpers";
 import {
-  CLEANUP_EVERY_MS, COLS, FORGET_PAGE, hydrateMemory, ListFilters, Memory, newId, now, PHRASE_MATCH, setSetting,
+  audit, CLEANUP_EVERY_MS, COLS, findByHash, FORGET_PAGE, getMemory, getSetting, hydrateMemory,
+  isExcluded, ListFilters, Memory, newId, now, PHRASE_MATCH, setSetting,
 } from "./vault/types";
 import { migrateVault } from "./vault/schema";
 import { earliestJobAt, enqueueIndexJobs } from "./vault/jobs";
-import { embedTexts, getIndexStatus, syncIndexJobs } from "./vault/index-sync";
+import { getIndexStatus, syncIndexJobs } from "./vault/index-sync";
 import { clearMemoryTags, queueTag, tagInBackground } from "./vault/tagging";
 import {
-  areaDefs as listAreaDefs, areaRuns as getAreaRuns, blockedAreas as getBlockedAreas,
+  areaRuns as getAreaRuns, blockedAreas as getBlockedAreas,
   labelArea as labelMemoryArea, labelAreasInBackground, listAreas as queryAreas,
   markAreaSummaryDirty as markAreaDirty, mergeArea as doMergeArea, promoteAreas as doPromoteAreas,
-  refreshAreaSummary as doRefreshAreaSummary, refreshAreaTerms as doRefreshAreaTerms,
+  refreshAreaSummary as doRefreshAreaSummary,
   relabelAreas as doRelabelAreas, removeArea as doRemoveArea, setMemoryArea as doSetMemoryArea,
   summarizeAreas as doSummarizeAreas, unblockArea as doUnblockArea, undoAreaRun as doUndoAreaRun,
   writeArea as doWriteArea,
 } from "./vault/areas";
 import { listMerges as queryMerges, mergeInBackground, queueMerge as enqueueMerge, undoMerge as doUndoMerge } from "./vault/merge";
-import { judgeConflicts, recallMemories } from "./vault/recall";
+import { recallMemories } from "./vault/recall";
 import { backupVault, exportVault, restoreVault } from "./vault/backup";
 import {
   CONFLICTS_SQL, DiagnosticsDeps, doctorVault, ELIGIBLE_AREA_SQL, FLAGGED_SQL, healthStatus as getHealthStatus,
@@ -39,7 +40,7 @@ import {
   approveSkill as doApproveSkill, createSkill as doCreateSkill, deleteSkill as doDeleteSkill,
   getActiveSkillByQuery, getSkillById, listActiveSkills as queryActiveSkills,
   listActiveSkillSummaries as queryActiveSkillSummaries, listSkills as querySkills,
-  proposeSkill as doProposeSkill, rejectSkill as doRejectSkill, SkillDeps, updateSkill as doUpdateSkill,
+  proposeSkill as doProposeSkill, rejectSkill as doRejectSkill, updateSkill as doUpdateSkill,
 } from "./vault/skills";
 import type { SkillStatus } from "./helpers";
 
@@ -58,8 +59,8 @@ export class MemoryVault extends DurableObject<Env> {
     // Daily history cleanup and index retries run on a Durable Object alarm; make sure schema and alarm are ready.
     ctx.blockConcurrencyWhile(async () => {
       migrateVault(this.sql, this.env, {
-        relabelAreas: (run) => this.relabelAreas(run),
-        clearArea: (id) => this.writeArea(id, null, null, null),
+        relabelAreas: (run) => doRelabelAreas(this.sql, run),
+        clearArea: (id) => doWriteArea(this.sql, id, null, null, null),
       });
       await this.scheduleAlarm();
     });
@@ -67,22 +68,8 @@ export class MemoryVault extends DurableObject<Env> {
 
   // ---------- areas (delegated to ./vault/areas.ts) ----------
   private areaDeps() {
-    return {
-      sql: this.sql, env: this.env, get: (id: string) => this.get(id), embed: (texts: string[]) => this.embed(texts),
-      audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => this.audit(action, memoryId, actor, details),
-      scheduleAlarm: () => this.scheduleAlarm(),
-    };
+    return { sql: this.sql, env: this.env, scheduleAlarm: () => this.scheduleAlarm() };
   }
-  private areaDefs() { return listAreaDefs(this.sql); }
-  private markAreaSummaryDirty(area: string | null | undefined) { markAreaDirty(this.sql, area); }
-  private writeArea(id: string, area: string | null, source: string | null, hint: string | null) { doWriteArea(this.sql, id, area, source, hint); }
-  private refreshAreaTerms(area: string) { doRefreshAreaTerms(this.sql, area); }
-  private labelArea(id: string, opts?: { explicit?: string | null; areas?: ReturnType<MemoryVault["areaDefs"]>; run?: string; reset?: boolean; skipDirty?: boolean }) {
-    labelMemoryArea(this.areaDeps(), id, opts);
-  }
-  private promoteAreas(run?: string, relabel = false) { doPromoteAreas(this.areaDeps(), run, relabel); }
-  private relabelAreas(run: string) { doRelabelAreas(this.areaDeps(), run); }
-  private summarizeAreas(onlyArea?: string) { return doSummarizeAreas({ sql: this.sql, env: this.env }, onlyArea); }
   async refreshAreaSummary(name: string, actor = "ui", opts?: { refreshDescription?: boolean }) { return doRefreshAreaSummary(this.areaDeps(), name, actor, opts); }
   async setMemoryArea(id: string, area: string | null, actor = "ui") { return doSetMemoryArea(this.areaDeps(), id, area, actor); }
   async mergeArea(from: string, into: string, actor = "ui") { return doMergeArea(this.areaDeps(), from, into, actor); }
@@ -90,26 +77,18 @@ export class MemoryVault extends DurableObject<Env> {
   async removedAreas() { return getBlockedAreas(this.sql); }
   async unblockArea(name: string, actor = "ui") { return doUnblockArea(this.areaDeps(), name, actor); }
   async areaRuns(limit = 20) { return getAreaRuns(this.sql, limit); }
-  async undoAreaRun(run: string, actor = "ui") { return doUndoAreaRun(this.areaDeps(), run, actor); }
+  async undoAreaRun(run: string, actor = "ui") { return doUndoAreaRun(this.sql, run, actor); }
   async listAreas() { return queryAreas(this.sql); }
 
   // ---------- merging repeats (delegated to ./vault/merge.ts) ----------
   private mergeDeps() {
     return {
       sql: this.sql, env: this.env,
-      get: (id: string) => this.get(id),
-      findByHash: (hash: string) => this.findByHash(hash),
-      isExcluded: (hash: string) => this.isExcluded(hash),
       markSuperseded: (oldId: string, byId: string, actor: string) => this.markSuperseded(oldId, byId, actor),
-      labelArea: (id: string, opts?: { run?: string }) => this.labelArea(id, opts),
-      queueIndex: (ids: string[]) => this.queueIndex(ids),
       syncIndex: (ids?: string[]) => this.syncIndex(ids),
       indexNow: (ids: string[]) => this.indexNow(ids),
-      judgeConflicts: (pairs: { a: string; b: string }[]) => this.judgeConflicts(pairs),
-      audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => this.audit(action, memoryId, actor, details),
     };
   }
-  private queueMerge(id: string) { enqueueMerge(this.sql, id); }
   async listMerges(limit = 20) { return queryMerges(this.sql, limit); }
   async undoMerge(mergeId: number, actor = "ui") { return doUndoMerge(this.mergeDeps(), mergeId, actor); }
 
@@ -121,22 +100,12 @@ export class MemoryVault extends DurableObject<Env> {
       .filter((d) => !d.undone).map((d) => ({ into: d.into, from: d.from, kept: !!d.kept }));
   }
   private audit(action: string, memoryId: string | null, actor = "system", details?: unknown) {
-    this.sql.exec(`INSERT INTO audit(action, memory_id, actor, details, timestamp) VALUES (?, ?, ?, ?, ?)`,
-      action, memoryId, actor, details === undefined ? null : JSON.stringify(details), now());
+    audit(this.sql, action, memoryId, actor, details);
   }
-  private get(id: string): Memory | null {
-    return hydrateMemory(this.sql.exec(`SELECT ${COLS} FROM memories WHERE id = ?`, id).toArray()[0]);
-  }
-  private isExcluded(hash: string) {
-    return this.sql.exec(`SELECT 1 FROM exclusions WHERE pattern_hash = ? LIMIT 1`, hash).toArray().length > 0;
-  }
-  private findByHash(hash: string): Memory | null {
-    // Copies can exist (a restated fact next to its superseded original), so prefer the current one.
-    return hydrateMemory(this.sql.exec(`SELECT ${COLS} FROM memories WHERE content_hash = ? AND status != 'rejected'
-      ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END LIMIT 1`, hash).toArray()[0]);
-  }
+  private get(id: string): Memory | null { return getMemory(this.sql, id); }
+  private isExcluded(hash: string) { return isExcluded(this.sql, hash); }
+  private findByHash(hash: string): Memory | null { return findByHash(this.sql, hash); }
 
-  private embed(texts: string[]) { return embedTexts(this.env, texts); }
   private queueIndex(ids: string[], reembed = false) { enqueueIndexJobs(this.sql, ids, reembed); }
   private syncIndex(ids?: string[]) { return syncIndexJobs(this.sql, this.env, this.indexing, () => this.scheduleAlarm(), ids); }
 
@@ -166,31 +135,26 @@ export class MemoryVault extends DurableObject<Env> {
     if (cur === null || at < cur) await this.ctx.storage.setAlarm(at);
   }
   private nextCleanupAt(): number {
-    const r = this.sql.exec(`SELECT value FROM settings WHERE key = 'next_cleanup_at'`).toArray()[0];
-    if (r) return Number(r.value);
+    const v = getSetting(this.sql, "next_cleanup_at");
+    if (v !== null) return Number(v);
     const at = Date.now() + 60_000;
-    this.sql.exec(`INSERT INTO settings(key, value) VALUES ('next_cleanup_at', ?)`, String(at));
+    setSetting(this.sql, "next_cleanup_at", String(at));
     return at;
   }
 
   private approvalMode(): "review" | "auto" {
-    const r = this.sql.exec(`SELECT value FROM settings WHERE key = 'approval_mode'`).toArray()[0];
-    return r?.value === "auto" ? "auto" : "review";
+    return getSetting(this.sql, "approval_mode") === "auto" ? "auto" : "review";
   }
 
   // ---------- session learning ----------
   private sessionDeps() {
     return {
       sql: this.sql, env: this.env,
-      embed: (texts: string[]) => this.embed(texts),
-      audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => this.audit(action, memoryId, actor, details),
       scheduleAlarm: () => this.scheduleAlarm(),
       insertProposed: (input: {
         content: string; type: string; source?: string | null; similar_to?: string | null;
         provenance?: string | null; seen_count?: number | null; actor: string;
       }) => this.insertSessionProposed(input),
-      findByHash: (hash: string) => this.findByHash(hash),
-      isExcluded: (hash: string) => this.isExcluded(hash),
     };
   }
 
@@ -222,10 +186,10 @@ export class MemoryVault extends DurableObject<Env> {
 
   /** Queue background labeling, tagging, merge check, area promotion, indexing, and alarm for a newly inserted memory. */
   private async afterInsert(id: string, hash: string, opts?: { area?: string; extraIndexIds?: string[] }) {
-    this.labelArea(id, opts?.area !== undefined ? { explicit: opts.area } : undefined);
+    labelMemoryArea(this.sql, id, opts?.area !== undefined ? { explicit: opts.area } : undefined);
     queueTag(this.sql, id, hash);
-    this.queueMerge(id);
-    this.promoteAreas();
+    enqueueMerge(this.sql, id);
+    doPromoteAreas(this.sql);
     const idx = await this.indexNow(opts?.extraIndexIds ? [id, ...opts.extraIndexIds] : [id]);
     await this.scheduleAlarm();
     return idx;
@@ -381,18 +345,9 @@ export class MemoryVault extends DurableObject<Env> {
   private importDeps(): ImportDeps {
     return {
       sql: this.sql,
+      env: this.env,
       approvalMode: () => this.approvalMode(),
-      get: (id) => this.get(id),
-      findByHash: (h) => this.findByHash(h),
-      isExcluded: (h) => this.isExcluded(h),
-      embed: (texts) => this.embed(texts),
-      areaDefs: () => this.areaDefs(),
-      labelArea: (id, opts) => this.labelArea(id, opts),
-      queueMerge: (id) => this.queueMerge(id),
-      promoteAreas: (run) => this.promoteAreas(run),
-      judgeConflicts: (pairs) => this.judgeConflicts(pairs),
       automaticMerges: () => this.automaticMerges(),
-      audit: (a, id, actor, details) => this.audit(a, id, actor, details),
       indexNow: (ids) => this.indexNow(ids),
       scheduleAlarm: () => this.scheduleAlarm(),
     };
@@ -419,17 +374,7 @@ export class MemoryVault extends DurableObject<Env> {
    * preferences") and `partial` what was cut to fit.
    */
   async recall(input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean; explain?: boolean }) {
-    return recallMemories({
-      sql: this.sql, env: this.env,
-      areaDefs: () => this.areaDefs(),
-      get: (id) => this.get(id),
-      embed: (texts) => this.embed(texts),
-      staleDays: () => this.projectStaleDays(),
-    }, input);
-  }
-
-  private judgeConflicts(pairs: { a: string; b: string }[]) {
-    return judgeConflicts(this.env, pairs);
+    return recallMemories({ sql: this.sql, env: this.env, staleDays: () => this.projectStaleDays() }, input);
   }
 
   async listMemories(filters: ListFilters = {}, limit = 50, offset = 0) {
@@ -565,8 +510,8 @@ export class MemoryVault extends DurableObject<Env> {
       this.sql.exec(`UPDATE memories SET similar_to = NULL, supersedes = ?, confirmed_at = CASE WHEN ? = 'ui' THEN COALESCE(confirmed_at, ?) ELSE confirmed_at END, updated_at = ? WHERE id = ?`,
         otherId, actor, t, t, id);
       this.markSuperseded(otherId, id, actor);
-      this.markAreaSummaryDirty(m.area);
-      this.markAreaSummaryDirty(other.area);
+      markAreaDirty(this.sql, m.area);
+      markAreaDirty(this.sql, other.area);
       this.audit("conflict_resolved", id, actor, { action, superseded: otherId });
       await this.indexNow([id, otherId]);
       return { ok: true, action, kept: id, superseded: otherId };
@@ -575,8 +520,8 @@ export class MemoryVault extends DurableObject<Env> {
       this.sql.exec(`UPDATE memories SET similar_to = NULL WHERE id = ?`, id);
       if (actor === "ui") this.sql.exec(`UPDATE memories SET confirmed_at = COALESCE(confirmed_at, ?), updated_at = ? WHERE id = ?`, t, t, otherId);
       this.markSuperseded(id, otherId, actor);
-      this.markAreaSummaryDirty(m.area);
-      this.markAreaSummaryDirty(other.area);
+      markAreaDirty(this.sql, m.area);
+      markAreaDirty(this.sql, other.area);
       this.audit("conflict_resolved", otherId, actor, { action, superseded: id });
       await this.indexNow([id, otherId]);
       return { ok: true, action, kept: otherId, superseded: id };
@@ -607,7 +552,7 @@ export class MemoryVault extends DurableObject<Env> {
     const t = now();
     this.sql.exec(`UPDATE memories SET status = 'active', confirmed_at = ?, updated_at = ? WHERE id = ?`, t, t, id);
     if (m.supersedes) this.markSuperseded(m.supersedes, id, actor);
-    this.markAreaSummaryDirty(m.area);
+    markAreaDirty(this.sql, m.area);
     this.audit("approve", id, actor);
     await this.indexNow(m.supersedes ? [id, m.supersedes] : [id]);
     return { ok: true };
@@ -617,7 +562,7 @@ export class MemoryVault extends DurableObject<Env> {
     if (!m) return { ok: false, error: "not found" };
     this.sql.exec(`UPDATE memories SET status = 'rejected', updated_at = ? WHERE id = ?`, now(), id);
     clearMemoryTags(this.sql, id);
-    this.markAreaSummaryDirty(m.area);
+    markAreaDirty(this.sql, m.area);
     this.audit("reject", id, actor);
     await this.indexNow([id]); // removes its vector: rejected items never surface semantically
     return { ok: true };
@@ -627,7 +572,7 @@ export class MemoryVault extends DurableObject<Env> {
     if (!m) return { ok: false, error: "not found" };
     this.sql.exec(`DELETE FROM memories WHERE id = ?`, id);
     clearMemoryTags(this.sql, id);
-    this.markAreaSummaryDirty(m.area);
+    markAreaDirty(this.sql, m.area);
     this.audit("delete", id, actor);
     await this.indexNow([id]);
     return { ok: true };
@@ -654,11 +599,11 @@ export class MemoryVault extends DurableObject<Env> {
       this.sql.exec(`UPDATE memories SET content = ?, type = ?, content_hash = ?, updated_at = ? WHERE id = ?`,
         content, type, hash, now(), id);
     }
-    this.markAreaSummaryDirty(m.area);
+    markAreaDirty(this.sql, m.area);
     this.audit("update", id, actor, { type });
-    this.labelArea(id, { reset: true });
+    labelMemoryArea(this.sql, id, { reset: true });
     if (hash !== m.content_hash) queueTag(this.sql, id, hash);
-    this.promoteAreas();
+    doPromoteAreas(this.sql);
     await this.scheduleAlarm();
     // The stored embedding no longer matches content_hash, so it is treated as stale until re-embedded.
     return { ok: true, ...(await this.indexNow([id])) };
@@ -690,7 +635,7 @@ export class MemoryVault extends DurableObject<Env> {
       this.sql.exec(`DELETE FROM memories WHERE id = ?`, m.id);
       this.sql.exec(`DELETE FROM staged_candidates WHERE content_hash = ?`, m.content_hash);
       clearMemoryTags(this.sql, m.id);
-      this.markAreaSummaryDirty(m.area);
+      markAreaDirty(this.sql, m.area);
       this.sql.exec(`INSERT INTO exclusions(id, pattern_hash, description, created_at) VALUES (?, ?, ?, ?)`,
         newId("excl"), m.content_hash, `forgotten ${m.type} (${input.id ? "by id" : "by phrase"})`, t);
       this.audit("forget", m.id, actor); // content-free on purpose
@@ -738,7 +683,7 @@ export class MemoryVault extends DurableObject<Env> {
   async newerDefaultGuide(): Promise<boolean> {
     const defaultHash = await sha256Hex(defaultGuide(this.env.OWNER_NAME));
     if (await sha256Hex((await this.getOperatingGuide()).content) === defaultHash) return false;
-    return this.sql.exec(`SELECT value FROM settings WHERE key = 'guide_default_seen'`).toArray()[0]?.value !== defaultHash;
+    return getSetting(this.sql, "guide_default_seen") !== defaultHash;
   }
   async getApprovalMode() { return this.approvalMode(); }
   async guideHistory() {
@@ -749,8 +694,8 @@ export class MemoryVault extends DurableObject<Env> {
     return row ? { ok: true, ...row } : { ok: false, error: "version not found" };
   }
   private projectStaleDays(): number {
-    const raw = this.sql.exec(`SELECT value FROM settings WHERE key = 'project_stale_days'`).toArray()[0]?.value;
-    const n = raw !== undefined ? parseRetentionDays(raw) : null;
+    const raw = getSetting(this.sql, "project_stale_days");
+    const n = raw !== null ? parseRetentionDays(raw) : null;
     return n !== null ? n : PROJECT_STALE_DAYS;
   }
   async getProjectStaleDays(): Promise<number> { return this.projectStaleDays(); }
@@ -772,14 +717,14 @@ export class MemoryVault extends DurableObject<Env> {
     ).one().n);
     const proposed_skills = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM skills WHERE status = 'proposed'`).one().n);
     const active_skills = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM skills WHERE status = 'active' AND enabled = 1`).one().n);
-    const last = this.sql.exec(`SELECT value FROM settings WHERE key = 'last_cleanup'`).toArray()[0];
+    const last = getSetting(this.sql, "last_cleanup");
     return {
       approval_mode: this.approvalMode(),
       retention: this.retention(),
       project_stale_days: staleDays,
-      last_cleanup: last ? JSON.parse(last.value as string) : null,
+      last_cleanup: last ? JSON.parse(last) : null,
       counts, conflicts, flagged, stale_projects, proposed_skills, active_skills,
-      index: await this.indexStatus(),
+      index: getIndexStatus(this.sql),
     };
   }
   private retention(): Retention {
@@ -842,8 +787,8 @@ export class MemoryVault extends DurableObject<Env> {
       audit = this.sql.exec(`SELECT COUNT(*) AS n FROM audit WHERE timestamp < ?`, audCut).one().n as number;
       this.sql.exec(`DELETE FROM audit WHERE timestamp < ?`, audCut);
     }
-    const sessions = sessCut ? expireSessions(this.sql, sessCut, (a, id, act, d) => this.audit(a, id, act, d)) : 0;
-    const staged = stagedCut ? expireStaged(this.sql, stagedCut, (a, id, act, d) => this.audit(a, id, act, d)) : 0;
+    const sessions = sessCut ? expireSessions(this.sql, sessCut) : 0;
+    const staged = stagedCut ? expireStaged(this.sql, stagedCut) : 0;
     this.queueIndex(superseded); // rejected rows already have no vectors
     await this.syncIndex(superseded);
     const result = { at: t, superseded: superseded.length, rejected: rejected.length, rejected_skills, audit, sessions, staged };
@@ -884,11 +829,6 @@ export class MemoryVault extends DurableObject<Env> {
       sql: this.sql, ctx: this.ctx,
       getOperatingGuide: () => this.getOperatingGuide(),
       getSettings: () => this.getSettings(),
-      queueIndex: (ids: string[], reembed?: boolean) => this.queueIndex(ids, reembed),
-      audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => this.audit(action, memoryId, actor, details),
-      areaDefs: () => this.areaDefs(),
-      refreshAreaTerms: (area: string) => this.refreshAreaTerms(area),
-      relabelAreas: (run: string) => this.relabelAreas(run),
       scheduleAlarm: () => this.scheduleAlarm(),
     };
   }
@@ -909,12 +849,12 @@ export class MemoryVault extends DurableObject<Env> {
       await runStage("merge", () => mergeInBackground(this.mergeDeps()));
       // Heavier AI stages wait when labeling did work this tick (!labeled pacing).
       if (!labeled) {
-        await runStage("tag", () => tagInBackground({ sql: this.sql, env: this.env, audit: (a, id, actor, d) => this.audit(a, id, actor, d) }));
+        await runStage("tag", () => tagInBackground(this.sql, this.env));
         await runStage("sessionDigest", () => digestSessionsInBackground(this.sessionDeps()));
-        await runStage("summarizeAreas", () => this.summarizeAreas());
+        await runStage("summarizeAreas", () => doSummarizeAreas({ sql: this.sql, env: this.env }));
       }
       if (Date.now() >= this.nextCleanupAt()) {
-        this.sql.exec(`UPDATE settings SET value = ? WHERE key = 'next_cleanup_at'`, String(Date.now() + CLEANUP_EVERY_MS));
+        setSetting(this.sql, "next_cleanup_at", String(Date.now() + CLEANUP_EVERY_MS));
         await runStage("cleanup", () => this.cleanup());
       }
     } finally { await this.scheduleAlarm(); }
@@ -932,17 +872,11 @@ export class MemoryVault extends DurableObject<Env> {
     await this.scheduleAlarm();
     return { ok: true, queued: ids.length };
   }
-  /** Index backlog, for the dashboard. */
-  async indexStatus() {
-    return getIndexStatus(this.sql);
-  }
 
   private diagnosticsDeps(): DiagnosticsDeps {
     return {
       sql: this.sql,
       getSettings: () => this.getSettings(),
-      queueIndex: (ids, reembed) => this.queueIndex(ids, reembed),
-      audit: (a, id, actor, details) => this.audit(a, id, actor, details),
       scheduleAlarm: () => this.scheduleAlarm(),
     };
   }
@@ -959,21 +893,15 @@ export class MemoryVault extends DurableObject<Env> {
   }
 
   // ---------- skills (delegated to ./vault/skills.ts) ----------
-  private skillDeps(): SkillDeps {
-    return {
-      sql: this.sql,
-      audit: (action, memoryId, actor, details) => this.audit(action, memoryId, actor, details),
-    };
-  }
   async listSkills(opts: { status?: SkillStatus; enabledOnly?: boolean } = {}) { return querySkills(this.sql, opts); }
   async listActiveSkills() { return queryActiveSkills(this.sql); }
   async listActiveSkillSummaries() { return queryActiveSkillSummaries(this.sql); }
   async getSkill(id: string) { return getSkillById(this.sql, id); }
   async getActiveSkill(query: string) { return getActiveSkillByQuery(this.sql, query); }
-  async createSkill(input: Parameters<typeof doCreateSkill>[1], actor = "ui") { return doCreateSkill(this.skillDeps(), input, actor); }
-  async proposeSkill(input: Parameters<typeof doProposeSkill>[1], actor = "mcp") { return doProposeSkill(this.skillDeps(), input, actor); }
-  async updateSkill(id: string, patch: Parameters<typeof doUpdateSkill>[2], actor = "ui") { return doUpdateSkill(this.skillDeps(), id, patch, actor); }
-  async approveSkill(id: string, overrides?: Parameters<typeof doApproveSkill>[2], actor = "ui") { return doApproveSkill(this.skillDeps(), id, overrides, actor); }
-  async rejectSkill(id: string, actor = "ui") { return doRejectSkill(this.skillDeps(), id, actor); }
-  async deleteSkill(id: string, actor = "ui") { return doDeleteSkill(this.skillDeps(), id, actor); }
+  async createSkill(input: Parameters<typeof doCreateSkill>[1], actor = "ui") { return doCreateSkill(this.sql, input, actor); }
+  async proposeSkill(input: Parameters<typeof doProposeSkill>[1], actor = "mcp") { return doProposeSkill(this.sql, input, actor); }
+  async updateSkill(id: string, patch: Parameters<typeof doUpdateSkill>[2], actor = "ui") { return doUpdateSkill(this.sql, id, patch, actor); }
+  async approveSkill(id: string, overrides?: Parameters<typeof doApproveSkill>[2], actor = "ui") { return doApproveSkill(this.sql, id, overrides, actor); }
+  async rejectSkill(id: string, actor = "ui") { return doRejectSkill(this.sql, id, actor); }
+  async deleteSkill(id: string, actor = "ui") { return doDeleteSkill(this.sql, id, actor); }
 }

@@ -267,3 +267,17 @@ export function chatText(r: unknown): string {
   if (typeof o?.response === "string") return o.response.trim();
   return o?.response === undefined || o?.response === null ? "" : JSON.stringify(o.response);
 }
+
+/** Lowercase kebab-case slug with common domain suffixes stripped ("BookClub.town" -> "bookclub"). */
+export function toSlug(s: string): string {
+  return s.toLowerCase().trim()
+    .replace(/\.(com|net|org|io|ai|app|dev|town|co|xyz)$/, "")
+    .replace(/[\s_.]+/g, "-").replace(/[^a-z0-9-]/g, "").replace(/-+/g, "-").replace(/^-|-$/g, "");
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Whole-word match for a kebab-case term in text ("frank-memory" also matches "frank memory"). */
+export function matchesTerm(text: string, term: string): boolean {
+  return new RegExp(`(?<![a-z0-9])${term.split("-").map(escapeRe).join("[-\\s]?")}(?![a-z0-9])`, "i").test(text);
+}

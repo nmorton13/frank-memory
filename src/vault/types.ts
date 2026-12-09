@@ -79,6 +79,32 @@ export function hydrateMemory(r: Record<string, unknown> | undefined): Memory | 
   return { ...(r as unknown as Memory), tags: parseStoredTags(r.tags) };
 }
 
+export function getSetting(sql: SqlStorage, key: string): string | null {
+  const r = sql.exec(`SELECT value FROM settings WHERE key = ?`, key).toArray()[0];
+  return r ? (r.value as string) : null;
+}
+
 export function setSetting(sql: SqlStorage, key: string, value: string) {
   sql.exec(`INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value);
+}
+
+export function audit(sql: SqlStorage, action: string, memoryId: string | null, actor = "system", details?: unknown) {
+  sql.exec(
+    `INSERT INTO audit(action, memory_id, actor, details, timestamp) VALUES (?, ?, ?, ?, ?)`,
+    action, memoryId, actor, details === undefined ? null : JSON.stringify(details), now(),
+  );
+}
+
+export function getMemory(sql: SqlStorage, id: string): Memory | null {
+  return hydrateMemory(sql.exec(`SELECT ${COLS} FROM memories WHERE id = ?`, id).toArray()[0]);
+}
+
+export function isExcluded(sql: SqlStorage, hash: string): boolean {
+  return sql.exec(`SELECT 1 FROM exclusions WHERE pattern_hash = ? LIMIT 1`, hash).toArray().length > 0;
+}
+
+export function findByHash(sql: SqlStorage, hash: string): Memory | null {
+  // Copies can exist (a restated fact next to its superseded original), so prefer the current one.
+  return hydrateMemory(sql.exec(`SELECT ${COLS} FROM memories WHERE content_hash = ? AND status != 'rejected'
+    ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END LIMIT 1`, hash).toArray()[0]);
 }

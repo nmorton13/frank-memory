@@ -6,15 +6,13 @@ import {
   areaSummaryPrompt, chatText, cleanAreaSummary, closestArea, normalizeArea, parseAreaNames,
   pickArea, resolveArea, SUMMARY_MODEL, withTimeout,
 } from "../helpers";
+import { embedTexts } from "./index-sync";
 import { deleteJob, enqueueHashJob, failJob, hasJob } from "./jobs";
-import { AREA_JOB_BATCH, AREA_JOB_MAX_ATTEMPTS, Memory, now, setSetting } from "./types";
+import { AREA_JOB_BATCH, AREA_JOB_MAX_ATTEMPTS, audit, getMemory, getSetting, now, setSetting } from "./types";
 
 export interface AreaDeps {
   sql: SqlStorage;
   env: Env;
-  get: (id: string) => Memory | null;
-  embed: (texts: string[]) => Promise<number[][] | null>;
-  audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => void;
   scheduleAlarm: () => Promise<void>;
 }
 
@@ -62,8 +60,8 @@ export function refreshAreaTerms(sql: SqlStorage, area: string) {
 }
 
 export function blockedAreas(sql: SqlStorage): string[] {
-  const r = sql.exec(`SELECT value FROM settings WHERE key = 'blocked_areas'`).toArray()[0];
-  return r ? (JSON.parse(r.value as string) as string[]) : [];
+  const v = getSetting(sql, "blocked_areas");
+  return v ? (JSON.parse(v) as string[]) : [];
 }
 
 function setBlockedAreas(sql: SqlStorage, names: string[]) {
@@ -71,11 +69,10 @@ function setBlockedAreas(sql: SqlStorage, names: string[]) {
 }
 
 export function labelArea(
-  deps: Pick<AreaDeps, "sql" | "audit">,
+  sql: SqlStorage,
   id: string,
   opts: { explicit?: string | null; areas?: AreaDef[]; run?: string; reset?: boolean; skipDirty?: boolean } = {},
 ) {
-  const { sql } = deps;
   const m = sql.exec(`SELECT content, type, source, status, content_hash, supersedes, area, area_source, area_hint,
       (SELECT o.area FROM memories o WHERE o.id = memories.supersedes) AS inherited FROM memories WHERE id = ?`, id).toArray()[0];
   if (!m) return;
@@ -93,7 +90,7 @@ export function labelArea(
   if (pick.hint && blockedAreas(sql).includes(pick.hint)) pick = { ...pick, hint: null };
   if (pick.area !== m.area || pick.source !== m.area_source || pick.hint !== m.area_hint) {
     writeArea(sql, id, pick.area, pick.source, pick.hint, m.area as string | null, opts.skipDirty);
-    if (pick.area !== m.area) deps.audit("area", id, "system", { from: m.area, to: pick.area, by: pick.source, run: opts.run ?? id });
+    if (pick.area !== m.area) audit(sql, "area", id, "system", { from: m.area, to: pick.area, by: pick.source, run: opts.run ?? id });
   }
   const live = m.status === "active" || m.status === "proposed";
   if (!pick.area && live && pick.source !== "agent" && pick.source !== "model")
@@ -101,8 +98,7 @@ export function labelArea(
   else deleteJob(sql, "area", id);
 }
 
-export function promoteAreas(deps: Pick<AreaDeps, "sql" | "audit">, run = `write-${now()}`, relabel = false) {
-  const { sql } = deps;
+export function promoteAreas(sql: SqlStorage, run = `write-${now()}`, relabel = false) {
   const ready = sql.exec(`SELECT area_hint AS name FROM memories WHERE area IS NULL AND area_hint IS NOT NULL
       AND status IN ('active','proposed') GROUP BY area_hint HAVING COUNT(*) >= ?`, AREA_MIN_MEMORIES).toArray();
   if (!ready.length && !relabel) return;
@@ -110,19 +106,19 @@ export function promoteAreas(deps: Pick<AreaDeps, "sql" | "audit">, run = `write
   for (const r of ready) {
     if (blocked.includes(r.name as string) || sql.exec(`SELECT 1 FROM areas WHERE name = ?`, r.name).toArray().length) continue;
     sql.exec(`INSERT INTO areas(name, created_by, created_at) VALUES (?, 'auto', ?)`, r.name, now());
-    deps.audit("area_created", null, "system", { name: r.name, run });
+    audit(sql, "area_created", null, "system", { name: r.name, run });
   }
   const areas = areaDefs(sql);
   for (const r of sql.exec(
     `SELECT id FROM memories WHERE area IS NULL AND (area_source IS NULL OR area_hint IS NOT NULL OR supersedes IS NOT NULL OR instr(lower(coalesce(source, '')), 'repo') > 0)`,
   ).toArray())
-    labelArea(deps, r.id as string, { areas, run, skipDirty: true });
+    labelArea(sql, r.id as string, { areas, run, skipDirty: true });
 }
 
-export function relabelAreas(deps: Pick<AreaDeps, "sql" | "audit">, run: string) {
-  const areas = areaDefs(deps.sql);
-  for (const r of deps.sql.exec(`SELECT id FROM memories ORDER BY created_at`).toArray()) labelArea(deps, r.id as string, { areas, run });
-  promoteAreas(deps, run);
+export function relabelAreas(sql: SqlStorage, run: string) {
+  const areas = areaDefs(sql);
+  for (const r of sql.exec(`SELECT id FROM memories ORDER BY created_at`).toArray()) labelArea(sql, r.id as string, { areas, run });
+  promoteAreas(sql, run);
 }
 
 async function askAreaModel(deps: AreaDeps, m: { content: string; type: string }, areas: AreaDef[]): Promise<string[]> {
@@ -155,7 +151,7 @@ async function learnAlias(
 ): Promise<{ area: string; added: boolean } | null> {
   let area = aliasOf(name, areas);
   if (!area && vecs.length) {
-    const v = await deps.embed([name.replace(/-/g, " ")]);
+    const v = await embedTexts(deps.env, [name.replace(/-/g, " ")]);
     if (v) area = closestArea(v[0], vecs, AREA_ALIAS_SIM, 0);
   }
   if (!area) return null;
@@ -165,7 +161,7 @@ async function learnAlias(
     def.aliases.push(name);
     deps.sql.exec(`UPDATE areas SET aliases = ? WHERE name = ?`, JSON.stringify(def.aliases), area);
     refreshAreaTerms(deps.sql, area);
-    deps.audit("area_alias", null, "system", { area, alias: name });
+    audit(deps.sql, "area_alias", null, "system", { area, alias: name });
   }
   return { area, added };
 }
@@ -185,7 +181,7 @@ async function describeAreas(deps: AreaDeps) {
       } catch (e) { console.warn("area description failed:", (e as Error).message); }
       if (!description) continue;
     }
-    const v = await deps.embed([`${name.replace(/-/g, " ")}: ${description}`]);
+    const v = await embedTexts(deps.env, [`${name.replace(/-/g, " ")}: ${description}`]);
     deps.sql.exec(`UPDATE areas SET description = ?, embedding = ? WHERE name = ?`, description, v ? new Float32Array(v[0]).buffer : null, name);
   }
 }
@@ -236,20 +232,20 @@ export async function labelAreasInBackground(deps: AreaDeps): Promise<boolean> {
         writeArea(sql, id, pick.area, pick.source, pick.hint, null, true, areas);
         if (pick.area) {
           touchedAreas.add(pick.area);
-          deps.audit("area", id, "system", { from: null, to: pick.area, by: pick.source, run });
+          audit(sql, "area", id, "system", { from: null, to: pick.area, by: pick.source, run });
         }
       }
       deleteJob(sql, "area", id, { contentHash: hash });
     } catch (e) {
       const { gaveUp } = failJob(sql, "area", id, (j.attempts as number) + 1, (e as Error).message, { maxAttempts: AREA_JOB_MAX_ATTEMPTS });
-      if (gaveUp) deps.audit("area_gave_up", id, "system", { error: (e as Error).message });
+      if (gaveUp) audit(sql, "area_gave_up", id, "system", { error: (e as Error).message });
     }
   }
   if (touchedAreas.size) {
     const list = [...touchedAreas];
     sql.exec(`UPDATE areas SET summary_dirty = 1 WHERE name IN (${list.map(() => "?").join(",")})`, ...list);
   }
-  promoteAreas(deps, run, changed);
+  promoteAreas(sql, run, changed);
   return true;
 }
 
@@ -296,7 +292,7 @@ export async function refreshAreaSummary(deps: AreaDeps, name: string, actor = "
   markAreaSummaryDirty(deps.sql, canonical);
   const updated = await summarizeAreas(deps, canonical);
   const row = deps.sql.exec(`SELECT description, summary, summary_updated_at FROM areas WHERE name = ?`, canonical).one();
-  deps.audit("area_summary_refresh", null, actor, { area: canonical, updated: updated > 0, ...(opts.refreshDescription ? { refresh_description: true } : {}) });
+  audit(deps.sql, "area_summary_refresh", null, actor, { area: canonical, updated: updated > 0, ...(opts.refreshDescription ? { refresh_description: true } : {}) });
   return {
     ok: true, area: canonical, description: (row.description as string) || null,
     summary: (row.summary as string | null) ?? null, summary_updated_at: (row.summary_updated_at as string | null) ?? null,
@@ -304,7 +300,7 @@ export async function refreshAreaSummary(deps: AreaDeps, name: string, actor = "
 }
 
 export async function setMemoryArea(deps: AreaDeps, id: string, area: string | null, actor = "ui") {
-  const m = deps.get(id);
+  const m = getMemory(deps.sql, id);
   if (!m) return { ok: false, error: "not found" };
   const general = area === null || area.trim().toLowerCase() === "general";
   const name = general ? null : normalizeArea(area);
@@ -313,11 +309,11 @@ export async function setMemoryArea(deps: AreaDeps, id: string, area: string | n
   if (target && !deps.sql.exec(`SELECT 1 FROM areas WHERE name = ?`, target).toArray().length) {
     deps.sql.exec(`INSERT INTO areas(name, created_by, created_at) VALUES (?, 'owner', ?)`, target, now());
     setBlockedAreas(deps.sql, blockedAreas(deps.sql).filter((b) => b !== target));
-    deps.audit("area_created", null, actor, { name: target });
+    audit(deps.sql, "area_created", null, actor, { name: target });
   }
   writeArea(deps.sql, id, target, "owner", null);
   deleteJob(deps.sql, "area", id);
-  deps.audit("area", id, actor, { from: m.area, to: target, by: "owner" });
+  audit(deps.sql, "area", id, actor, { from: m.area, to: target, by: "owner" });
   await deps.scheduleAlarm();
   return { ok: true, area: target };
 }
@@ -344,7 +340,7 @@ export async function mergeArea(deps: AreaDeps, from: string, into: string, acto
   sql.exec(`DELETE FROM areas WHERE name = ?`, src);
   setBlockedAreas(sql, blockedAreas(sql).filter((b) => b !== target));
   refreshAreaTerms(sql, target);
-  deps.audit(existing ? "area_merge" : "area_rename", null, actor, { from: src, into: target, memories: moved });
+  audit(sql, existing ? "area_merge" : "area_rename", null, actor, { from: src, into: target, memories: moved });
   return { ok: true, into: target, memories: moved, renamed: !existing };
 }
 
@@ -357,8 +353,8 @@ export async function removeArea(deps: AreaDeps, name: string, actor = "ui") {
   setBlockedAreas(sql, [...blockedAreas(sql), n]);
   for (const id of ids) writeArea(sql, id, null, null, null);
   const areas = areaDefs(sql);
-  for (const id of ids) labelArea(deps, id, { areas, run: `remove-${n}` });
-  deps.audit("area_removed", null, actor, { name: n, memories: ids.length });
+  for (const id of ids) labelArea(sql, id, { areas, run: `remove-${n}` });
+  audit(sql, "area_removed", null, actor, { name: n, memories: ids.length });
   await deps.scheduleAlarm();
   return { ok: true, memories: ids.length };
 }
@@ -369,8 +365,8 @@ export async function unblockArea(deps: AreaDeps, name: string, actor = "ui") {
   setBlockedAreas(sql, blockedAreas(sql).filter((b) => b !== n));
   for (const r of sql.exec(`SELECT id FROM memories WHERE area IS NULL AND (area_source IS NULL OR area_source = 'model')`).toArray())
     writeArea(sql, r.id as string, null, null, null);
-  relabelAreas(deps, `unblock-${n}`);
-  deps.audit("area_unblocked", null, actor, { name: n });
+  relabelAreas(sql, `unblock-${n}`);
+  audit(sql, "area_unblocked", null, actor, { name: n });
   await deps.scheduleAlarm();
   return { ok: true };
 }
@@ -382,14 +378,13 @@ export function areaRuns(sql: SqlStorage, limit = 20) {
     GROUP BY run ORDER BY finished DESC LIMIT ?`, limit).toArray();
 }
 
-export function undoAreaRun(deps: AreaDeps, run: string, actor = "ui") {
-  const { sql } = deps;
+export function undoAreaRun(sql: SqlStorage, run: string, actor = "ui") {
   const rows = sql.exec(`SELECT id, memory_id, details FROM audit WHERE action = 'area' AND actor = 'system'
       AND json_extract(details, '$.run') = ? AND json_extract(details, '$.undone') IS NULL ORDER BY id DESC`, run).toArray();
   let restored = 0;
   for (const r of rows) {
     const d = JSON.parse(r.details as string) as { from: string | null; to: string | null };
-    const m = deps.get(r.memory_id as string);
+    const m = getMemory(sql, r.memory_id as string);
     if (m && m.area === d.to) {
       const back = d.from && sql.exec(`SELECT 1 FROM areas WHERE name = ?`, d.from).toArray().length ? d.from : null;
       writeArea(sql, m.id, back, "owner", null);
@@ -398,7 +393,7 @@ export function undoAreaRun(deps: AreaDeps, run: string, actor = "ui") {
     }
     sql.exec(`UPDATE audit SET details = json_set(details, '$.undone', ?) WHERE id = ?`, now(), r.id);
   }
-  deps.audit("area_undo", null, actor, { run, restored });
+  audit(sql, "area_undo", null, actor, { run, restored });
   return { ok: true, restored };
 }
 

@@ -1,25 +1,21 @@
 // Bulk import, batch listing, and undoable batch removal.
+import type { Env } from "../env";
 import {
   bestMatch, classifySimilarity, CLEF_MIN_CONFLICT, coerceItems, contentHash, ImportItem, looksLikeSecret,
   MAX_CONTENT_LEN, MAX_IMPORT_ITEMS, MAX_IMPORT_TEXT, MemoryStatus, metadataProblem, splitImportText, unitVector,
 } from "../helpers";
+import { areaDefs, labelArea, promoteAreas } from "./areas";
+import { embedTexts } from "./index-sync";
+import { queueMerge } from "./merge";
+import { judgeConflicts } from "./recall";
 import { clearMemoryTags, queueTag } from "./tagging";
-import { Memory, newId, now } from "./types";
+import { audit, findByHash, getMemory, isExcluded, newId, now } from "./types";
 
 export interface ImportDeps {
   sql: SqlStorage;
+  env: Env;
   approvalMode: () => "review" | "auto";
-  get: (id: string) => Memory | null;
-  findByHash: (hash: string) => Memory | null;
-  isExcluded: (hash: string) => boolean;
-  embed: (texts: string[]) => Promise<number[][] | null>;
-  areaDefs: () => { name: string; aliases: string[] }[];
-  labelArea: (id: string, opts?: { areas?: { name: string; aliases: string[] }[]; run?: string }) => void;
-  queueMerge: (id: string) => void;
-  promoteAreas: (run?: string) => void;
-  judgeConflicts: (pairs: { a: string; b: string }[]) => Promise<number[] | null>;
   automaticMerges: () => { into: string; from: string[]; kept: boolean }[];
-  audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => void;
   indexNow: (ids: string[]) => Promise<{ indexed: number } | { index_pending: number; warning: string }>;
   scheduleAlarm: () => Promise<void>;
 }
@@ -56,13 +52,13 @@ export async function bulkRememberVault(
     const meta = metadataProblem(it);
     if (meta) { if (meta.kind === "secret") secrets++; else invalid++; continue; }
     const hash = await contentHash(content);
-    if (seen.has(hash) || deps.findByHash(hash)) { duplicates++; continue; }
-    if (deps.isExcluded(hash)) { excluded++; continue; }
+    if (seen.has(hash) || findByHash(deps.sql, hash)) { duplicates++; continue; }
+    if (isExcluded(deps.sql, hash)) { excluded++; continue; }
     seen.add(hash);
     candidates.push({ ...it, content, hash });
   }
 
-  const vecs = candidates.length ? await deps.embed(candidates.map((c) => c.content)) : null;
+  const vecs = candidates.length ? await embedTexts(deps.env, candidates.map((c) => c.content)) : null;
   type PoolItem = { id: string; content: string; vec: Float32Array };
   const pool: PoolItem[] = [];
   if (vecs) {
@@ -71,14 +67,14 @@ export async function bulkRememberVault(
   }
 
   const nearDuplicates: { content: string; matches_id: string; matches: string; similarity: number }[] = [];
-  const areas = deps.areaDefs();
+  const areas = areaDefs(deps.sql);
   const inserted: { id: string; type: string; status: string; content: string }[] = [];
   const review: { id: string; similar_to: string; similarity: number }[] = [];
   candidates.forEach((c, i) => {
     // Check again: a forget or an identical save may have landed while we waited for embeddings.
     // From here to the inserts nothing awaits, so no other request can interleave.
-    if (deps.isExcluded(c.hash)) { excluded++; return; }
-    if (deps.findByHash(c.hash)) { duplicates++; return; }
+    if (isExcluded(deps.sql, c.hash)) { excluded++; return; }
+    if (findByHash(deps.sql, c.hash)) { duplicates++; return; }
     let status: MemoryStatus = "active";
     let similarTo: string | null = null, similarity = 0;
     let unit: Float32Array | null = null;
@@ -103,9 +99,9 @@ export async function bulkRememberVault(
       id, c.content, type, status, c.source ?? input.source ?? null, c.hash, batchId, c.source_date ?? null, t, t, similarTo,
       vecs ? new Float32Array(vecs[i]).buffer : null, vecs ? c.hash : null);
     if (similarTo) review.push({ id, similar_to: similarTo, similarity });
-    deps.labelArea(id, { areas, run: batchId });
+    labelArea(deps.sql, id, { areas, run: batchId });
     queueTag(deps.sql, id, c.hash);
-    deps.queueMerge(id);
+    queueMerge(deps.sql, id);
     inserted.push({ id, type, status, content: c.content });
     // Later items in the same batch are compared against this one too.
     if (unit) pool.push({ id, content: c.content, vec: unit });
@@ -114,7 +110,7 @@ export async function bulkRememberVault(
   // In auto mode a similar item is flagged as a possible conflict only if Clef finds a contradiction (without Clef, all stay flagged).
   if (auto && review.length) {
     const text = (id: string) => (deps.sql.exec(`SELECT content FROM memories WHERE id = ?`, id).toArray()[0]?.content as string) ?? "";
-    const conflict = await deps.judgeConflicts(review.map((r) => ({ a: text(r.similar_to), b: text(r.id) })));
+    const conflict = await judgeConflicts(deps.env, review.map((r) => ({ a: text(r.similar_to), b: text(r.id) })));
     if (conflict) for (let i = review.length - 1; i >= 0; i--) {
       if (conflict[i] >= CLEF_MIN_CONFLICT) continue;
       deps.sql.exec(`UPDATE memories SET similar_to = NULL WHERE id = ?`, review[i].id);
@@ -123,9 +119,9 @@ export async function bulkRememberVault(
   }
   if (inserted.length) {
     deps.sql.exec(`INSERT INTO batches(id, source, added, created_at) VALUES (?, ?, ?, ?)`, batchId, input.source ?? null, inserted.length, t);
-    deps.promoteAreas(batchId);
+    promoteAreas(deps.sql, batchId);
   }
-  deps.audit("bulk_remember", null, actor, {
+  audit(deps.sql, "bulk_remember", null, actor, {
     batch_id: batchId, added: inserted.length, needs_review: auto ? 0 : review.length, possible_conflicts: auto ? review.length : 0, near_duplicates: nearDuplicates.length,
     duplicates, excluded, secrets, invalid,
   });
@@ -164,13 +160,13 @@ export async function undoBatchVault(deps: ImportDeps, batchId: string, actor = 
   const restored: string[] = [];
   for (const id of replaced) {
     const stillReplaced = deps.sql.exec(`SELECT 1 FROM memories WHERE supersedes = ? AND status IN ('active','superseded') LIMIT 1`, id).toArray().length > 0 ||
-      merges.some((m) => !removed.has(m.into) && m.from.includes(id) && deps.get(m.into));
-    if (stillReplaced || deps.get(id)?.status !== "superseded") continue;
+      merges.some((m) => !removed.has(m.into) && m.from.includes(id) && getMemory(deps.sql, m.into));
+    if (stillReplaced || getMemory(deps.sql, id)?.status !== "superseded") continue;
     deps.sql.exec(`UPDATE memories SET status = 'active', updated_at = ? WHERE id = ?`, t, id);
     restored.push(id);
   }
   deps.sql.exec(`UPDATE batches SET undone_at = ? WHERE id = ?`, t, batchId);
-  deps.audit("undo_batch", null, actor, { batch_id: batchId, removed: ids.length, restored });
+  audit(deps.sql, "undo_batch", null, actor, { batch_id: batchId, removed: ids.length, restored });
   await deps.indexNow([...ids, ...restored]);
   return { ok: true, removed: ids.length, restored: restored.length };
 }

@@ -4,7 +4,7 @@ import {
   findSkillMatch, looksLikeSecret, MAX_SKILL_CONTENT_LEN, MAX_SKILL_DESC_LEN,
   MAX_SKILL_NAME_LEN, MAX_SKILL_REASON_LEN, normalizeSkillSlug, SkillStatus,
 } from "../helpers";
-import { newId, now } from "./types";
+import { audit, newId, now } from "./types";
 
 export interface Skill {
   id: string;
@@ -28,11 +28,6 @@ export interface ActiveSkillSummary {
   name: string;
   description: string;
   updated_at: string;
-}
-
-export interface SkillDeps {
-  sql: SqlStorage;
-  audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => void;
 }
 
 const SKILL_COLS = "id, slug, name, description, content, status, enabled, source_url, source, reason, created_at, updated_at";
@@ -120,7 +115,7 @@ export function getActiveSkillByQuery(sql: SqlStorage, query: string): { skill: 
 }
 
 export function createSkill(
-  deps: SkillDeps,
+  sql: SqlStorage,
   input: { slug?: string; name?: string; description: string; content: string; enabled?: boolean; source_url?: string | null; source?: string | null; replace?: boolean },
   actor = "ui",
 ) {
@@ -131,27 +126,27 @@ export function createSkill(
   const sourceUrl = input.source_url?.trim() || null;
   const source = input.source?.trim() || (actor === "ui" ? "dashboard" : actor);
 
-  const existing = hydrateSkill(deps.sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'active'`, v.slug).toArray()[0]);
+  const existing = hydrateSkill(sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'active'`, v.slug).toArray()[0]);
   if (existing) {
     if (!input.replace) return { ok: false as const, error: `An active skill with slug "${v.slug}" already exists.` };
     // Replacing keeps the owner's on/off choice unless the caller sets `enabled` explicitly.
     const keepEnabled = input.enabled === undefined ? (existing.enabled ? 1 : 0) : enabled;
-    deps.sql.exec(
+    sql.exec(
       `UPDATE skills SET name = ?, description = ?, content = ?, enabled = ?, source_url = ?, source = ?, updated_at = ? WHERE id = ?`,
       v.name, v.description, v.content, keepEnabled, sourceUrl ?? existing.source_url, source, t, existing.id,
     );
-    deps.audit("skill_update", existing.id, actor, { slug: v.slug, replaced: true });
-    return { ok: true as const, replaced: true, skill: getSkillById(deps.sql, existing.id)! };
+    audit(sql, "skill_update", existing.id, actor, { slug: v.slug, replaced: true });
+    return { ok: true as const, replaced: true, skill: getSkillById(sql, existing.id)! };
   }
 
   const id = newId("skl");
-  deps.sql.exec(
+  sql.exec(
     `INSERT INTO skills(id, slug, name, description, content, status, enabled, source_url, source, reason, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, NULL, ?, ?)`,
     id, v.slug, v.name, v.description, v.content, enabled, sourceUrl, source, t, t,
   );
-  deps.audit("skill_add", id, actor, { slug: v.slug, source_url: sourceUrl });
-  return { ok: true as const, replaced: false, skill: getSkillById(deps.sql, id)! };
+  audit(sql, "skill_add", id, actor, { slug: v.slug, source_url: sourceUrl });
+  return { ok: true as const, replaced: false, skill: getSkillById(sql, id)! };
 }
 
 /**
@@ -159,50 +154,50 @@ export function createSkill(
  * because skills are trusted instructions that require explicit owner review.
  */
 export function proposeSkill(
-  deps: SkillDeps,
+  sql: SqlStorage,
   input: { slug?: string; name?: string; description: string; content: string; reason?: string; source?: string | null; source_url?: string | null },
   actor = "mcp",
 ) {
   const v = validateSkillFields(input);
   if ("error" in v) return { ok: false as const, error: v.error };
   if (looksLikeSecret(v.content) || looksLikeSecret(v.description)) {
-    deps.audit("skill_secret_reject", null, actor, { slug: v.slug });
+    audit(sql, "skill_secret_reject", null, actor, { slug: v.slug });
     return { ok: false as const, rejected: "secret" as const, error: "Skill looks like it contains a secret or credential and was not stored." };
   }
 
   const t = now();
   const source = input.source?.trim() || actor;
   const sourceUrl = input.source_url?.trim() || null;
-  const activeExisting = hydrateSkill(deps.sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'active'`, v.slug).toArray()[0]);
+  const activeExisting = hydrateSkill(sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'active'`, v.slug).toArray()[0]);
 
   // If a pending proposal for this slug already exists, update it in place instead of piling up duplicates.
-  const pendingExisting = hydrateSkill(deps.sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'proposed'`, v.slug).toArray()[0]);
+  const pendingExisting = hydrateSkill(sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'proposed'`, v.slug).toArray()[0]);
   if (pendingExisting) {
-    deps.sql.exec(
+    sql.exec(
       `UPDATE skills SET name = ?, description = ?, content = ?, source = ?, source_url = ?, reason = ?, updated_at = ? WHERE id = ?`,
       v.name, v.description, v.content, source, sourceUrl, v.reason, t, pendingExisting.id,
     );
-    deps.audit("skill_propose", pendingExisting.id, actor, { slug: v.slug, updated_pending: true, updates_active: !!activeExisting });
-    return { ok: true as const, status: "proposed" as const, updated_pending: true, updates_active: !!activeExisting, skill: getSkillById(deps.sql, pendingExisting.id)! };
+    audit(sql, "skill_propose", pendingExisting.id, actor, { slug: v.slug, updated_pending: true, updates_active: !!activeExisting });
+    return { ok: true as const, status: "proposed" as const, updated_pending: true, updates_active: !!activeExisting, skill: getSkillById(sql, pendingExisting.id)! };
   }
 
   const id = newId("skl");
-  deps.sql.exec(
+  sql.exec(
     `INSERT INTO skills(id, slug, name, description, content, status, enabled, source_url, source, reason, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, 'proposed', 1, ?, ?, ?, ?, ?)`,
     id, v.slug, v.name, v.description, v.content, sourceUrl, source, v.reason, t, t,
   );
-  deps.audit("skill_propose", id, actor, { slug: v.slug, updates_active: !!activeExisting });
-  return { ok: true as const, status: "proposed" as const, updated_pending: false, updates_active: !!activeExisting, skill: getSkillById(deps.sql, id)! };
+  audit(sql, "skill_propose", id, actor, { slug: v.slug, updates_active: !!activeExisting });
+  return { ok: true as const, status: "proposed" as const, updated_pending: false, updates_active: !!activeExisting, skill: getSkillById(sql, id)! };
 }
 
 export function updateSkill(
-  deps: SkillDeps,
+  sql: SqlStorage,
   id: string,
   patch: { slug?: string; name?: string; description?: string; content?: string; enabled?: boolean; source_url?: string | null },
   actor = "ui",
 ) {
-  const cur = getSkillById(deps.sql, id);
+  const cur = getSkillById(sql, id);
   if (!cur) return { ok: false as const, error: "skill not found" };
   const v = validateSkillFields({
     slug: patch.slug ?? cur.slug,
@@ -213,28 +208,28 @@ export function updateSkill(
   if ("error" in v) return { ok: false as const, error: v.error };
 
   if (cur.status === "active" && v.slug !== cur.slug) {
-    const conflict = deps.sql.exec(`SELECT id FROM skills WHERE slug = ? AND status = 'active' AND id != ?`, v.slug, id).toArray()[0];
+    const conflict = sql.exec(`SELECT id FROM skills WHERE slug = ? AND status = 'active' AND id != ?`, v.slug, id).toArray()[0];
     if (conflict) return { ok: false as const, error: `An active skill with slug "${v.slug}" already exists.` };
   }
 
   const enabled = patch.enabled === undefined ? (cur.enabled ? 1 : 0) : (patch.enabled ? 1 : 0);
   const sourceUrl = patch.source_url === undefined ? cur.source_url : (patch.source_url?.trim() || null);
   const t = now();
-  deps.sql.exec(
+  sql.exec(
     `UPDATE skills SET slug = ?, name = ?, description = ?, content = ?, enabled = ?, source_url = ?, updated_at = ? WHERE id = ?`,
     v.slug, v.name, v.description, v.content, enabled, sourceUrl, t, id,
   );
-  deps.audit("skill_update", id, actor, { slug: v.slug, enabled: Boolean(enabled) });
-  return { ok: true as const, skill: getSkillById(deps.sql, id)! };
+  audit(sql, "skill_update", id, actor, { slug: v.slug, enabled: Boolean(enabled) });
+  return { ok: true as const, skill: getSkillById(sql, id)! };
 }
 
 export function approveSkill(
-  deps: SkillDeps,
+  sql: SqlStorage,
   id: string,
   overrides: { slug?: string; name?: string; description?: string; content?: string } = {},
   actor = "ui",
 ) {
-  const cur = getSkillById(deps.sql, id);
+  const cur = getSkillById(sql, id);
   if (!cur) return { ok: false as const, error: "skill not found" };
   if (cur.status !== "proposed") return { ok: false as const, error: `skill is already ${cur.status}` };
 
@@ -247,37 +242,37 @@ export function approveSkill(
   if ("error" in v) return { ok: false as const, error: v.error };
 
   const t = now();
-  const existing = hydrateSkill(deps.sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'active'`, v.slug).toArray()[0]);
+  const existing = hydrateSkill(sql.exec(`SELECT ${SKILL_COLS} FROM skills WHERE slug = ? AND status = 'active'`, v.slug).toArray()[0]);
   if (existing) {
-    deps.sql.exec(
+    sql.exec(
       `UPDATE skills SET name = ?, description = ?, content = ?, source_url = ?, source = ?, reason = NULL, updated_at = ? WHERE id = ?`,
       v.name, v.description, v.content, cur.source_url ?? existing.source_url, cur.source ?? existing.source, t, existing.id,
     );
-    deps.sql.exec(`DELETE FROM skills WHERE id = ?`, id);
-    deps.audit("skill_approve", existing.id, actor, { slug: v.slug, replaced_from: id });
-    return { ok: true as const, replaced: true, skill: getSkillById(deps.sql, existing.id)! };
+    sql.exec(`DELETE FROM skills WHERE id = ?`, id);
+    audit(sql, "skill_approve", existing.id, actor, { slug: v.slug, replaced_from: id });
+    return { ok: true as const, replaced: true, skill: getSkillById(sql, existing.id)! };
   }
 
-  deps.sql.exec(
+  sql.exec(
     `UPDATE skills SET slug = ?, name = ?, description = ?, content = ?, status = 'active', enabled = 1, updated_at = ? WHERE id = ?`,
     v.slug, v.name, v.description, v.content, t, id,
   );
-  deps.audit("skill_approve", id, actor, { slug: v.slug, replaced: false });
-  return { ok: true as const, replaced: false, skill: getSkillById(deps.sql, id)! };
+  audit(sql, "skill_approve", id, actor, { slug: v.slug, replaced: false });
+  return { ok: true as const, replaced: false, skill: getSkillById(sql, id)! };
 }
 
-export function rejectSkill(deps: SkillDeps, id: string, actor = "ui") {
-  const cur = getSkillById(deps.sql, id);
+export function rejectSkill(sql: SqlStorage, id: string, actor = "ui") {
+  const cur = getSkillById(sql, id);
   if (!cur) return { ok: false as const, error: "skill not found" };
-  deps.sql.exec(`UPDATE skills SET status = 'rejected', enabled = 0, updated_at = ? WHERE id = ?`, now(), id);
-  deps.audit("skill_reject", id, actor, { slug: cur.slug });
-  return { ok: true as const, skill: getSkillById(deps.sql, id)! };
+  sql.exec(`UPDATE skills SET status = 'rejected', enabled = 0, updated_at = ? WHERE id = ?`, now(), id);
+  audit(sql, "skill_reject", id, actor, { slug: cur.slug });
+  return { ok: true as const, skill: getSkillById(sql, id)! };
 }
 
-export function deleteSkill(deps: SkillDeps, id: string, actor = "ui") {
-  const cur = getSkillById(deps.sql, id);
+export function deleteSkill(sql: SqlStorage, id: string, actor = "ui") {
+  const cur = getSkillById(sql, id);
   if (!cur) return { ok: false as const, error: "skill not found" };
-  deps.sql.exec(`DELETE FROM skills WHERE id = ?`, id);
-  deps.audit("skill_delete", id, actor, { slug: cur.slug });
+  sql.exec(`DELETE FROM skills WHERE id = ?`, id);
+  audit(sql, "skill_delete", id, actor, { slug: cur.slug });
   return { ok: true as const, deleted: id };
 }

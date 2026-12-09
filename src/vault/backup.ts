@@ -1,8 +1,10 @@
 import {
   Backup, BACKUP_FORMAT, BACKUP_VERSION, base64ToBuffer, bufferToBase64, contentHash, normalizeTagList, parseBackup, parseStoredTags, TYPE_ORDER,
 } from "../helpers";
+import { areaDefs, refreshAreaTerms, relabelAreas } from "./areas";
+import { enqueueIndexJobs } from "./jobs";
 import { writeMemoryTags } from "./tagging";
-import { COLS, EMBED_DIMS, EMBED_MODEL, hydrateMemory, LOCAL_SETTINGS, Memory, now } from "./types";
+import { audit, COLS, EMBED_DIMS, EMBED_MODEL, hydrateMemory, LOCAL_SETTINGS, now } from "./types";
 
 /** Owner rows a backup restores. A non-empty one of these refuses restore unless replace=1. */
 export const RESTORE_GUARDED_TABLES = [
@@ -41,11 +43,6 @@ export interface BackupDeps {
   ctx: DurableObjectState;
   getOperatingGuide: () => Promise<{ content: string; version: number; updated_at: string }>;
   getSettings: () => Promise<unknown>;
-  queueIndex: (ids: string[], reembed?: boolean) => void;
-  audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => void;
-  areaDefs: () => { name: string; aliases: string[] }[];
-  refreshAreaTerms: (area: string) => void;
-  relabelAreas: (run: string) => void;
   scheduleAlarm: () => Promise<void>;
 }
 
@@ -166,10 +163,10 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
           sk.id, sk.slug, sk.name, sk.description, sk.content, sk.status, sk.enabled ? 1 : 0,
           sk.source_url ?? null, sk.source ?? null, sk.reason ?? null, sk.created_at, sk.updated_at);
       }
-      deps.queueIndex([...previous, ...memories.map((m) => m.id)]);
-      deps.audit("restore", null, actor, { from: b.exported_at, replaced: previous.length, ...restored, reembed });
-      for (const a of deps.areaDefs()) deps.refreshAreaTerms(a.name);
-      deps.relabelAreas("restore");
+      enqueueIndexJobs(deps.sql, [...previous, ...memories.map((m) => m.id)]);
+      audit(deps.sql, "restore", null, actor, { from: b.exported_at, replaced: previous.length, ...restored, reembed });
+      for (const a of areaDefs(deps.sql)) refreshAreaTerms(deps.sql, a.name);
+      relabelAreas(deps.sql, "restore");
     });
   } catch (e) {
     return { ok: false, error: `restore failed and nothing was changed: ${(e as Error).message}` };

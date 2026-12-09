@@ -8,15 +8,14 @@ import {
   relevanceQuestion, repoFromSource, resolveArea, sanitizeFtsQuery, scoreRecallHit, slimMemory, tagsNamedIn, TYPE_ORDER,
   VECTORIZE_TIMEOUT_MS, withTimeout,
 } from "../helpers";
+import { areaDefs } from "./areas";
+import { embedTexts } from "./index-sync";
 import { listKnownTags } from "./tagging";
-import { COLS, FRESH_WINDOW_MS, hydrateMemory, Memory, RecallHit, RecallWhy, TAG_EXPANSION_MAX } from "./types";
+import { COLS, FRESH_WINDOW_MS, getMemory, hydrateMemory, Memory, RecallHit, RecallWhy, TAG_EXPANSION_MAX } from "./types";
 
 export interface RecallDeps {
   sql: SqlStorage;
   env: Env;
-  areaDefs: () => AreaDef[];
-  get: (id: string) => Memory | null;
-  embed: (texts: string[]) => Promise<number[][] | null>;
   staleDays?: () => number;
 }
 
@@ -40,7 +39,7 @@ export async function recallMemories(
   input: { query: string; limit?: number; type?: string; status?: string; area?: string; complete?: boolean; explain?: boolean },
 ) {
   const staleDays = deps.staleDays ? deps.staleDays() : PROJECT_STALE_DAYS;
-  const areas = deps.areaDefs();
+  const areas = areaDefs(deps.sql);
   const asked = normalizeArea(input.area);
   const named = areasNamedIn(input.query ?? "", areas);
   const explicitArea = asked ? resolveArea(asked, areas) : named.length === 1 ? named[0] : null;
@@ -184,14 +183,14 @@ export async function searchMemories(
     (input.status ? m.status === input.status : m.status === "active" || m.status === "proposed");
   const rows = new Map<string, Memory>();
   const eligible = (id: string) => {
-    const m = rows.get(id) ?? deps.get(id);
+    const m = rows.get(id) ?? getMemory(deps.sql, id);
     if (m) rows.set(id, m);
     return !!m && allowed(m);
   };
 
   let semantic: string[] = []; let semanticOk = false;
   const sims = new Map<string, number>();
-  const qv = await deps.embed([query]);
+  const qv = await embedTexts(deps.env, [query]);
   if (qv) {
     try {
       const res = await withTimeout(deps.env.VECTORIZE.query(qv[0], { topK: 100, returnMetadata: "none" }), VECTORIZE_TIMEOUT_MS, "vectorize query");

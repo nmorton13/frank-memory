@@ -1,5 +1,6 @@
 // Lightweight cross-area entity/topic tags: normalization, extraction prompt, parsing, and query matching.
 import { AREA_MODEL } from "./areas";
+import { matchesTerm, toSlug } from "./core";
 
 export const TAG_MODEL = AREA_MODEL;
 export const MAX_TAGS_PER_MEMORY = 4;
@@ -30,9 +31,7 @@ export function ownerTagBlocklist(ownerName?: string): Set<string> {
 /** Canonical tag slug: lowercase kebab-case, 2..40 chars, generic words (and optional exclusions) filtered out. */
 export function normalizeTag(s: unknown, exclude?: Set<string>): string | null {
   if (typeof s !== "string") return null;
-  const n = s.toLowerCase().trim()
-    .replace(/\.(com|net|org|io|ai|app|dev|town|co|xyz)$/, "")
-    .replace(/[\s_.]+/g, "-").replace(/[^a-z0-9-]/g, "").replace(/-+/g, "-").replace(/^-|-$/g, "");
+  const n = toSlug(s);
   return n.length >= 2 && n.length <= 40 && !GENERIC_TAGS.has(n) && !exclude?.has(n) ? n : null;
 }
 
@@ -91,15 +90,7 @@ export function parseTags(answer: string, exclude?: Set<string>): string[] | nul
   }
 }
 
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 /** Known tags that appear in `text` as whole words ("mac-mini" also matches "mac mini"). */
 export function tagsNamedIn(text: string, knownTags: string[]): string[] {
-  const found: string[] = [];
-  for (const tag of knownTags) {
-    if (tag.length < 2) continue;
-    if (new RegExp(`(?<![a-z0-9])${tag.split("-").map(escapeRe).join("[-\\s]?")}(?![a-z0-9])`, "i").test(text))
-      found.push(tag);
-  }
-  return found;
+  return knownTags.filter((tag) => tag.length >= 2 && matchesTerm(text, tag));
 }

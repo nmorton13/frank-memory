@@ -2,13 +2,7 @@
 import type { Env } from "../env";
 import { AI_TIMEOUT_MS, chatText, normalizeTagList, ownerTagBlocklist, parseTags, TAG_MODEL, tagExtractPrompt, withTimeout } from "../helpers";
 import { deleteJob, dueJobs, enqueueHashJob, failJob } from "./jobs";
-import { TAG_JOB_BATCH, TAG_JOB_MAX_ATTEMPTS } from "./types";
-
-export interface TagDeps {
-  sql: SqlStorage;
-  env: Env;
-  audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => void;
-}
+import { audit, TAG_JOB_BATCH, TAG_JOB_MAX_ATTEMPTS } from "./types";
 
 export function queueTag(sql: SqlStorage, id: string, contentHash: string) {
   enqueueHashJob(sql, "tag", id, contentHash, true);
@@ -40,8 +34,7 @@ export function listKnownTags(sql: SqlStorage, limit = 200): string[] {
 }
 
 /** Extract 0–4 concrete entity/topic tags for queued memories in the background (alarm). */
-export async function tagInBackground(deps: TagDeps): Promise<number> {
-  const { sql, env } = deps;
+export async function tagInBackground(sql: SqlStorage, env: Env): Promise<number> {
   const jobs = dueJobs(sql, "tag", TAG_JOB_BATCH);
   if (!jobs.length) return 0;
   const exclude = ownerTagBlocklist(env.OWNER_NAME);
@@ -70,7 +63,7 @@ export async function tagInBackground(deps: TagDeps): Promise<number> {
       deleteJob(sql, "tag", id, { contentHash: hash });
     } catch (e) {
       const { gaveUp } = failJob(sql, "tag", id, j.attempts + 1, (e as Error).message, { maxAttempts: TAG_JOB_MAX_ATTEMPTS });
-      if (gaveUp) deps.audit("tag_gave_up", id, "system", { error: (e as Error).message });
+      if (gaveUp) audit(sql, "tag_gave_up", id, "system", { error: (e as Error).message });
     }
   }
   return tagged;

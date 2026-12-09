@@ -1,4 +1,5 @@
 // Areas: normalization, rules, background labeling prompts, and living area summaries.
+import { matchesTerm, toSlug } from "./core";
 import { cosine } from "./recall";
 
 /**
@@ -28,9 +29,7 @@ export interface AreaDef { name: string; aliases: string[] }
 /** Canonical area name: lowercase words joined by "-", without a domain suffix ("BookClub.town" -> "bookclub"). Null for none. */
 export function normalizeArea(s: string | null | undefined): string | null {
   if (typeof s !== "string") return null;
-  const n = s.toLowerCase().trim()
-    .replace(/\.(com|net|org|io|ai|app|dev|town|co|xyz)$/, "")
-    .replace(/[\s_.]+/g, "-").replace(/[^a-z0-9-]/g, "").replace(/-+/g, "-").replace(/^-|-$/g, "");
+  const n = toSlug(s);
   return n && n.length <= 40 && !GENERIC_AREA_NAMES.has(n) ? n : null;
 }
 
@@ -43,15 +42,12 @@ export function repoFromSource(source: string | null | undefined): string | null
   return normalizeArea(source?.match(/\brepo[:\s]+([\w.-]+)/i)?.[1]);
 }
 
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 /** Areas whose name or an alias appears in the text as a whole word; "frank-memory" also matches "frank memory". */
 export function areasNamedIn(text: string, areas: AreaDef[]): string[] {
   const found: string[] = [];
   for (const a of areas) {
     const terms = [a.name, ...a.aliases].filter((t) => t.length >= 3);
-    if (terms.some((t) => new RegExp(`(?<![a-z0-9])${t.split("-").map(escapeRe).join("[-\\s]?")}(?![a-z0-9])`, "i").test(text)))
-      found.push(a.name);
+    if (terms.some((t) => matchesTerm(text, t))) found.push(a.name);
   }
   return found;
 }

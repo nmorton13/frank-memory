@@ -399,10 +399,12 @@ function render(el, rows, mode) {
   $(el).innerHTML = rows.length ? rows.map((m) => memHtml(m, mode)).join("") : '<span class="muted">Nothing here.</span>';
 }
 
+const RETENTION_KEYS = ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"];
+
 async function loadSettings() {
   const s = await call("/settings");
   $("mode").value = s.approval_mode;
-  for (const k of ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"]) $("r_" + k).value = s.retention[k];
+  for (const k of RETENTION_KEYS) $("r_" + k).value = s.retention[k];
   projectStaleDays = Number(s.project_stale_days ?? 60);
   $("r_project_stale_days").value = projectStaleDays;
   if ($("staledays-label")) $("staledays-label").textContent = projectStaleDays > 0 ? String(projectStaleDays) : "off (0)";
@@ -736,12 +738,13 @@ async function loadDoctor() {
   const badge = $("docbadge");
   badge.textContent = d.ok ? "healthy" : "needs attention";
   badge.className = "pill " + (d.ok ? "st-active" : "st-proposed");
+  const fmtQueue = (label, q) => label + ": " + q.pending + " pending, " + q.failing + " failing (" + q.stuck + " stuck)";
   const rows = [
     "Index queue: " + d.index.pending + " pending, " + d.index.failing + " failing",
-    "Area jobs: " + d.area_jobs.pending + " pending, " + d.area_jobs.failing + " failing (" + d.area_jobs.stuck + " stuck)",
-    "Merge jobs: " + d.merge_jobs.pending + " pending, " + d.merge_jobs.failing + " failing (" + d.merge_jobs.stuck + " stuck)",
-    ...(d.tag_jobs ? ["Tag jobs: " + d.tag_jobs.pending + " pending, " + d.tag_jobs.failing + " failing (" + d.tag_jobs.stuck + " stuck)"] : []),
-    ...(d.session_digest_jobs ? ["Session digest jobs: " + d.session_digest_jobs.pending + " pending, " + d.session_digest_jobs.failing + " failing (" + d.session_digest_jobs.stuck + " stuck)"] : []),
+    fmtQueue("Area jobs", d.area_jobs),
+    fmtQueue("Merge jobs", d.merge_jobs),
+    ...(d.tag_jobs ? [fmtQueue("Tag jobs", d.tag_jobs)] : []),
+    ...(d.session_digest_jobs ? [fmtQueue("Session digest jobs", d.session_digest_jobs)] : []),
     ...(d.sessions_pending != null ? ["Sessions pending digest: " + d.sessions_pending] : []),
     ...(d.staged != null ? ["Staged candidates: " + d.staged] : []),
     "Embedding drift: " + d.embedding_drift + " memories missing/stale embeddings",
@@ -776,7 +779,7 @@ function renderProposedSkills(rows) {
       ? '<div class="sim"><b>Replaces active skill <code>' + esc(s.slug) + '</code>:</b> ' + esc(s.existing_active.description) +
         '<details style="margin-top:.3rem"><summary class="meta">View current active instructions</summary><pre class="summary-box" style="white-space:pre-wrap;margin:.3rem 0">' + esc(s.existing_active.content) + '</pre></details></div>'
       : '';
-    return '<div class="m" data-skill-id="' + esc(s.id) + '">' +
+    return '<div class="mem" data-skill-id="' + esc(s.id) + '">' +
       '<div class="row"><span class="pill area">' + esc(s.slug) + '</span><b>' + esc(s.name) + '</b>' +
       (s.existing_active ? '<span class="pill st-proposed">updates active</span>' : '<span class="pill st-proposed">new skill</span>') + '</div>' +
       '<div class="c" style="margin:.35rem 0">' + esc(s.description) + '</div>' +
@@ -785,10 +788,10 @@ function renderProposedSkills(rows) {
       '<details style="margin:.35rem 0"><summary class="meta">Preview instructions (' + s.content.length + ' chars)</summary>' +
       '<pre class="summary-box" style="white-space:pre-wrap;margin:.3rem 0">' + esc(s.content) + '</pre></details>' +
       '<div class="meta">' + meta + '</div>' +
-      '<div class="acts" style="margin-top:.4rem">' +
-        '<button class="p sm" onclick="approveSkill(\'' + esc(s.id) + '\')">' + (s.existing_active ? 'Approve &amp; replace' : 'Approve') + '</button>' +
-        '<button class="sm" onclick="editSkill(\'' + esc(s.id) + '\', true)">Edit &amp; Approve</button>' +
-        '<button class="d sm" onclick="rejectSkill(\'' + esc(s.id) + '\')">Reject</button>' +
+      '<div class="row" style="margin-top:.4rem">' +
+        '<button class="p sm" data-action="skill-approve">' + (s.existing_active ? 'Approve &amp; replace' : 'Approve') + '</button>' +
+        '<button class="sm" data-action="skill-edit" data-arg="1">Edit &amp; Approve</button>' +
+        '<button class="d sm" data-action="skill-reject">Reject</button>' +
       '</div></div>';
   }).join("");
 }
@@ -806,7 +809,7 @@ async function loadSkills() {
       "updated " + fmt(s.updated_at),
       s.source_url && ('<a href="' + esc(s.source_url) + '" target="_blank" rel="noopener">source URL</a>'),
     ].filter(Boolean).join(" · ");
-    return '<div class="m" data-skill-id="' + esc(s.id) + '">' +
+    return '<div class="mem" data-skill-id="' + esc(s.id) + '">' +
       '<div class="row">' +
         '<span class="pill area">/' + esc(s.slug) + '</span>' +
         '<b>' + esc(s.name) + '</b>' +
@@ -816,11 +819,11 @@ async function loadSkills() {
       '<details style="margin:.35rem 0"><summary class="meta">Instructions (' + s.content.length + ' chars)</summary>' +
       '<pre class="summary-box" style="white-space:pre-wrap;margin:.3rem 0">' + esc(s.content) + '</pre></details>' +
       '<div class="meta">' + meta + '</div>' +
-      '<div class="acts" style="margin-top:.4rem">' +
-        '<button class="sm" onclick="toggleSkill(\'' + esc(s.id) + '\',' + (!s.enabled) + ')">' + (s.enabled ? 'Disable' : 'Enable') + '</button>' +
-        '<button class="sm" onclick="editSkill(\'' + esc(s.id) + '\', false)">Edit</button>' +
-        (s.source_url ? '<button class="sm" onclick="refetchSkill(\'' + esc(s.id) + '\')">Re-fetch URL</button>' : '') +
-        '<button class="d sm" onclick="deleteSkill(\'' + esc(s.id) + '\')">Delete</button>' +
+      '<div class="row" style="margin-top:.4rem">' +
+        '<button class="sm" data-action="skill-toggle" data-arg="' + (s.enabled ? '0' : '1') + '">' + (s.enabled ? 'Disable' : 'Enable') + '</button>' +
+        '<button class="sm" data-action="skill-edit" data-arg="0">Edit</button>' +
+        (s.source_url ? '<button class="sm" data-action="skill-refetch">Re-fetch URL</button>' : '') +
+        '<button class="d sm" data-action="skill-delete">Delete</button>' +
       '</div></div>';
   }).join("");
 }
@@ -870,7 +873,6 @@ async function refetchSkill(id) {
   if (!s || !s.source_url) return;
   const r = await call("/skills/import-url", "POST", { url: s.source_url, save: true, id });
   if (r.ok) { toast("Skill updated from source URL"); refresh(); }
-  else toast(r.error || "Re-fetch failed");
 }
 
 function editSkill(id, andApprove) {
@@ -906,14 +908,12 @@ function editSkill(id, andApprove) {
       ? await call("/skills/" + encodeURIComponent(id) + "/approve", "POST", payload)
       : await call("/skills/" + encodeURIComponent(id), "PATCH", payload);
     if (r.ok) { toast(andApprove ? "Skill approved" : "Skill updated"); refresh(); }
-    else toast(r.error || "Save failed");
   };
 }
 
 async function approveSkill(id) {
   const r = await call("/skills/" + encodeURIComponent(id) + "/approve", "POST", {});
   if (r.ok) { toast(r.replaced ? "Skill approved & replaced existing" : "Skill approved"); refresh(); }
-  else toast(r.error || "Approve failed");
 }
 
 async function rejectSkill(id) {
@@ -954,7 +954,7 @@ async function loadDefaultGuide() {
 }
 async function saveGuide() { const r = await call("/guide", "PUT", { content: $("guide").value }); if (r.ok) { toast("Guide v" + r.version); $("gdiff").style.display = "none"; loadGuide(); } }
 async function saveRetention() {
-  const retention = {}; for (const k of ["superseded_days", "rejected_days", "audit_days", "session_days", "staged_days"]) retention[k] = $("r_" + k).value;
+  const retention = {}; for (const k of RETENTION_KEYS) retention[k] = $("r_" + k).value;
   const r = await call("/settings", "PUT", { retention, project_stale_days: $("r_project_stale_days").value });
   if (r.ok) { toast("Settings saved"); loadSettings(); loadInbox(); }
 }
@@ -1005,6 +1005,7 @@ document.addEventListener("click", (e) => {
   const action = el.dataset.action, arg = el.dataset.arg;
   const memCard = el.closest(".mem[data-id]"), id = memCard?.dataset.id;
   const areaCard = el.closest(".mem[data-area]"), area = areaCard?.dataset.area;
+  const skillId = el.closest(".mem[data-skill-id]")?.dataset.skillId;
   switch (action) {
     case "approve": if (id) act(id, "approve"); break;
     case "approve-replace": if (id) act(id, "approve", 1); break;
@@ -1030,6 +1031,12 @@ document.addEventListener("click", (e) => {
     case "unblock-area": if (arg) unblockArea(arg); break;
     case "undo-run": if (arg) undoRun(arg); break;
     case "undo-merge": if (arg) undoMerge(Number(arg)); break;
+    case "skill-approve": if (skillId) approveSkill(skillId); break;
+    case "skill-reject": if (skillId) rejectSkill(skillId); break;
+    case "skill-edit": if (skillId) editSkill(skillId, arg === "1"); break;
+    case "skill-toggle": if (skillId) toggleSkill(skillId, arg === "1"); break;
+    case "skill-refetch": if (skillId) refetchSkill(skillId); break;
+    case "skill-delete": if (skillId) deleteSkill(skillId); break;
   }
 });
 
@@ -1038,7 +1045,7 @@ $("q").onkeydown = (e) => { if (e.key === "Enter") { page = 0; loadList(); } };
 $("ftype").onchange = $("fstatus").onchange = $("farea").onchange = $("agentview").onchange = () => { page = 0; loadList(); };
 
 const initTab = location.hash.slice(1);
-if (["inbox","memories","areas","import","activity","settings"].includes(initTab)) showTab(initTab);
+if (["inbox","memories","areas","skills","import","activity","settings"].includes(initTab)) showTab(initTab);
 refresh();
 if (activeTab !== "settings") { loadGuide(); loadApps(); }
 </script>

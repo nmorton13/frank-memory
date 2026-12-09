@@ -5,23 +5,21 @@ import {
   looksLikeSecret, lostDetails, MAX_CONTENT_LEN, MERGE_MIN_SIM, MERGE_MODEL, mergeCheckPrompt, mergePrompt,
   sameFactPrompt, withTimeout,
 } from "../helpers";
-import { deferJob, deleteJob, dueJobs, enqueueHashJob, failJob, hasJob } from "./jobs";
+import { labelArea } from "./areas";
+import { deferJob, deleteJob, dueJobs, enqueueHashJob, enqueueIndexJobs, failJob, hasJob } from "./jobs";
+import { judgeConflicts } from "./recall";
 import { clearMemoryTags, queueTag } from "./tagging";
-import { Memory, MERGE_JOB_BATCH, MERGE_JOB_MAX_ATTEMPTS, MERGE_MAX_WAIT_MS, MergeRow, newId, now, UNTOUCHED } from "./types";
+import {
+  audit, findByHash, getMemory, isExcluded, MERGE_JOB_BATCH, MERGE_JOB_MAX_ATTEMPTS,
+  MERGE_MAX_WAIT_MS, MergeRow, newId, now, UNTOUCHED,
+} from "./types";
 
 export interface MergeDeps {
   sql: SqlStorage;
   env: Env;
-  get: (id: string) => Memory | null;
-  findByHash: (hash: string) => Memory | null;
-  isExcluded: (hash: string) => boolean;
   markSuperseded: (oldId: string, byId: string, actor: string) => void;
-  labelArea: (id: string, opts?: { run?: string }) => void;
-  queueIndex: (ids: string[]) => void;
   syncIndex: (ids?: string[]) => Promise<{ indexed: number; pending: number; error?: string }>;
   indexNow: (ids: string[]) => Promise<{ indexed?: number; index_pending?: number; warning?: string }>;
-  judgeConflicts: (pairs: { a: string; b: string }[]) => Promise<number[] | null>;
-  audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => void;
 }
 
 export function queueMerge(sql: SqlStorage, id: string) {
@@ -53,9 +51,9 @@ async function askMerge(deps: MergeDeps, a: MergeRow, b: MergeRow): Promise<stri
   const same = await ask(sameFactPrompt(a.type, a.content, b.content), 5);
   if (!same) throw new Error("merge model gave no answer");
   if (!isYes(same)) return null;
-  const conflict = await deps.judgeConflicts([{ a: a.content, b: b.content }]);
+  const conflict = await judgeConflicts(deps.env, [{ a: a.content, b: b.content }]);
   if (conflict && conflict[0] >= CLEF_MIN_CONFLICT) {
-    deps.audit("merge_refused", b.id, "system", { with: a.id, reason: "contradiction", conflict: Number(conflict[0].toFixed(4)) });
+    audit(deps.sql, "merge_refused", b.id, "system", { with: a.id, reason: "contradiction", conflict: Number(conflict[0].toFixed(4)) });
     return null;
   }
   const [short, long] = a.content.length <= b.content.length ? [a, b] : [b, a];
@@ -74,10 +72,10 @@ function applyMerge(deps: MergeDeps, a: MergeRow, b: MergeRow, content: string, 
     const other = kept === a ? b : a;
     if (!kept.supersedes) sql.exec(`UPDATE memories SET supersedes = ? WHERE id = ?`, other.id, kept.id);
     deps.markSuperseded(other.id, kept.id, "system");
-    deps.audit("merge", kept.id, "system", { run, into: kept.id, from: [other.id], kept: true });
+    audit(sql, "merge", kept.id, "system", { run, into: kept.id, from: [other.id], kept: true });
     return [other.id];
   }
-  if (deps.findByHash(hash) || deps.isExcluded(hash)) return [];
+  if (findByHash(sql, hash) || isExcluded(sql, hash)) return [];
   const [older, newer] = a.created_at <= b.created_at ? [a, b] : [b, a];
   const id = newId(); const t = now();
   const sourceDate = [a.source_date, b.source_date].filter(Boolean).sort().pop() ?? null;
@@ -85,10 +83,10 @@ function applyMerge(deps: MergeDeps, a: MergeRow, b: MergeRow, content: string, 
     VALUES (?, ?, ?, 'active', ?, ?, ?, NULL, ?, NULL, ?, ?)`, id, content, a.type, older.id, `merged from ${older.id} and ${newer.id}`, hash, sourceDate, t, t);
   deps.markSuperseded(older.id, id, "system");
   deps.markSuperseded(newer.id, id, "system");
-  deps.labelArea(id, { run });
+  labelArea(sql, id, { run });
   queueTag(sql, id, hash);
-  deps.audit("merge", id, "system", { run, into: id, from: [older.id, newer.id] });
-  deps.queueIndex([id]);
+  audit(sql, "merge", id, "system", { run, into: id, from: [older.id, newer.id] });
+  enqueueIndexJobs(sql, [id]);
   queueMerge(sql, id);
   return [id, older.id, newer.id];
 }
@@ -122,7 +120,7 @@ export async function mergeInBackground(deps: MergeDeps) {
       done();
     } catch (e) {
       const { gaveUp } = failJob(sql, "merge", id, j.attempts + 1, (e as Error).message, { maxAttempts: MERGE_JOB_MAX_ATTEMPTS });
-      if (gaveUp) deps.audit("merge_gave_up", id, "system", { error: (e as Error).message });
+      if (gaveUp) audit(sql, "merge_gave_up", id, "system", { error: (e as Error).message });
     }
   }
   if (changed.length) await deps.syncIndex(changed);
@@ -145,7 +143,7 @@ export async function undoMerge(deps: MergeDeps, mergeId: number, actor = "ui") 
   if (!r) return { ok: false, error: "merge not found" };
   const d = JSON.parse(r.details as string) as { into: string; from: string[]; kept?: boolean; undone?: string };
   if (d.undone) return { ok: false, error: "this merge was already undone" };
-  if (deps.get(d.into)?.status !== "active" || d.from.some((id) => deps.get(id)?.status !== "superseded"))
+  if (getMemory(sql, d.into)?.status !== "active" || d.from.some((id) => getMemory(sql, id)?.status !== "superseded"))
     return { ok: false, error: "these memories changed after the merge, so it can't be undone automatically" };
   const t = now();
   for (const id of d.from) sql.exec(`UPDATE memories SET status = 'active', updated_at = ? WHERE id = ?`, t, id);
@@ -153,6 +151,6 @@ export async function undoMerge(deps: MergeDeps, mergeId: number, actor = "ui") 
   else { sql.exec(`DELETE FROM memories WHERE id = ?`, d.into); clearMemoryTags(sql, d.into); }
   deleteJob(sql, "merge", d.into);
   sql.exec(`UPDATE audit SET details = json_set(details, '$.undone', ?) WHERE id = ?`, t, mergeId);
-  deps.audit("merge_undo", d.into, actor, { merge: mergeId, restored: d.from });
+  audit(sql, "merge_undo", d.into, actor, { merge: mergeId, restored: d.from });
   return { ok: true, restored: d.from.length, ...(await deps.indexNow([d.into, ...d.from])) };
 }

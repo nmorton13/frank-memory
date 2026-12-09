@@ -187,22 +187,12 @@ async function api(req: Request, url: URL, vault: DurableObjectStub<MemoryVault>
     const parsedBody = parseSkillBody(await body());
     if (!parsedBody.ok) return json({ ok: false, error: parsedBody.error }, 400);
     const b = parsedBody.data;
-    if (b.markdown?.trim()) {
-      const parsed = parseSkillMarkdown(b.markdown, b.slug);
-      const res = await vault.createSkill({
-        slug: b.slug?.trim() ? b.slug : (parsed.slug ?? undefined),
-        name: b.name?.trim() ? b.name : parsed.name,
-        description: b.description?.trim() ? b.description : parsed.description,
-        content: parsed.content,
-        enabled: b.enabled,
-        source_url: b.source_url ?? null,
-        source: b.source ?? "dashboard",
-        replace: b.replace,
-      }, "ui");
-      return json(res, res.ok ? 200 : 400);
-    }
+    const parsed = b.markdown?.trim() ? parseSkillMarkdown(b.markdown, b.slug) : null;
     const res = await vault.createSkill({
-      slug: b.slug, name: b.name, description: b.description ?? "", content: b.content ?? "",
+      slug: b.slug?.trim() ? b.slug : (parsed?.slug ?? b.slug),
+      name: b.name?.trim() ? b.name : (parsed?.name ?? b.name),
+      description: b.description?.trim() ? b.description : (parsed?.description ?? ""),
+      content: parsed ? parsed.content : (b.content ?? ""),
       enabled: b.enabled, source_url: b.source_url ?? null, source: b.source ?? "dashboard", replace: b.replace,
     }, "ui");
     return json(res, res.ok ? 200 : 400);
@@ -315,6 +305,11 @@ function grantIdOf(req: Request): string | null {
   return parts.length === 3 && parts[1] ? parts[1] : null;
 }
 
+const revokedResponse = () => new Response(
+  JSON.stringify({ error: "invalid_token", error_description: "This app's access was revoked. Connect it again to continue." }),
+  { status: 401, headers: { "content-type": "application/json", "www-authenticate": 'Bearer error="invalid_token"' } },
+);
+
 /** /mcp: only reached after the OAuth provider validated an access token. */
 const mcpApiHandler = {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -322,15 +317,9 @@ const mcpApiHandler = {
     const vault = vaultStub(env);
     // KV is eventually consistent and a refresh can race a revoke, so check the vault's own revoked list.
     const grantId = grantIdOf(req);
-    if (!grantId)
-      return new Response(JSON.stringify({ error: "invalid_token", error_description: "This app's access was revoked. Connect it again to continue." }), {
-        status: 401, headers: { "content-type": "application/json", "www-authenticate": 'Bearer error="invalid_token"' },
-      });
+    if (!grantId) return revokedResponse();
     const [revoked, skills] = await Promise.all([vault.isGrantRevoked(grantId), vault.listActiveSkillSummaries()]);
-    if (revoked)
-      return new Response(JSON.stringify({ error: "invalid_token", error_description: "This app's access was revoked. Connect it again to continue." }), {
-        status: 401, headers: { "content-type": "application/json", "www-authenticate": 'Bearer error="invalid_token"' },
-      });
+    if (revoked) return revokedResponse();
     const allowedHostnames = mcpAllowedHostnames(env);
     return createMcpHandler(() => buildMcpServer(vault, { client: props.clientName, ownerName: env.OWNER_NAME, skills }), {
       route: "/mcp",

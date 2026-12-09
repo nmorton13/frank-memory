@@ -1,8 +1,8 @@
 // Operational health, deep diagnostics (/api/doctor), safe repairs, and shared SQL filter predicates.
 import { AREA_SUMMARY_MIN_MEMORIES } from "../helpers";
 import type { getIndexStatus } from "./index-sync";
-import { countJobs, jobStats, resetFailingJobs } from "./jobs";
-import { AREA_JOB_MAX_ATTEMPTS, MERGE_JOB_MAX_ATTEMPTS, now, SESSION_DIGEST_MAX_ATTEMPTS, TAG_JOB_MAX_ATTEMPTS } from "./types";
+import { countJobs, enqueueIndexJobs, jobStats, resetFailingJobs } from "./jobs";
+import { AREA_JOB_MAX_ATTEMPTS, audit, MERGE_JOB_MAX_ATTEMPTS, now, SESSION_DIGEST_MAX_ATTEMPTS, TAG_JOB_MAX_ATTEMPTS } from "./types";
 
 /** Shared SQL WHERE predicates for content-debt counts and filtered listings. */
 export const CONFLICTS_SQL = `status = 'active' AND similar_to IS NOT NULL AND EXISTS (SELECT 1 FROM memories s WHERE s.id = memories.similar_to AND s.status = 'active')`;
@@ -21,8 +21,6 @@ export interface DiagnosticsDeps {
     index: ReturnType<typeof getIndexStatus>;
     last_cleanup: any;
   }>;
-  queueIndex: (ids: string[], reembed?: boolean) => void;
-  audit: (action: string, memoryId: string | null, actor?: string, details?: unknown) => void;
   scheduleAlarm: () => Promise<void>;
 }
 
@@ -101,14 +99,14 @@ export async function repairDoctorVault(
       tag: resetFailingJobs(deps.sql, "tag"),
       session_digest: resetFailingJobs(deps.sql, "session_digest"),
     };
-    deps.audit("doctor_repair", null, actor, { action, reset });
+    audit(deps.sql, "doctor_repair", null, actor, { action, reset });
     await deps.scheduleAlarm();
     return { ok: true, action, reset };
   }
   if (action === "reembed_missing") {
     const ids = deps.sql.exec(`SELECT id FROM memories WHERE ${EMBEDDING_DRIFT_SQL}`).toArray().map((r) => r.id as string);
-    deps.queueIndex(ids, true);
-    deps.audit("doctor_repair", null, actor, { action, queued: ids.length });
+    enqueueIndexJobs(deps.sql, ids, true);
+    audit(deps.sql, "doctor_repair", null, actor, { action, queued: ids.length });
     await deps.scheduleAlarm();
     return { ok: true, action, queued: ids.length };
   }
@@ -118,7 +116,7 @@ export async function repairDoctorVault(
       AREA_SUMMARY_MIN_MEMORIES,
     ).toArray().map((r) => r.name as string);
     for (const name of eligible) deps.sql.exec(`UPDATE areas SET summary_dirty = 1 WHERE name = ?`, name);
-    deps.audit("doctor_repair", null, actor, { action, marked: eligible.length });
+    audit(deps.sql, "doctor_repair", null, actor, { action, marked: eligible.length });
     await deps.scheduleAlarm();
     return { ok: true, action, marked: eligible.length };
   }
