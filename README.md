@@ -17,7 +17,7 @@ Inspired by [Notion's agent memory setup](https://developers.notion.com/prompts/
 ```bash
 npm install
 npx wrangler login
-npx wrangler vectorize create frank-memory-index --dimensions=768 --metric=cosine
+npx wrangler vectorize create <your-index-name> --dimensions=768 --metric=cosine  # e.g. frank-memory-index (match index_name in wrangler.jsonc)
 npx wrangler kv namespace create OAUTH_KV  # replace the id in wrangler.jsonc with the one it prints
 npx wrangler deploy                         # then set up Cloudflare Access below
 ```
@@ -54,7 +54,7 @@ npm run dev                      # http://localhost:8787, signed in as DEV_OWNER
 
 ### Seeding
 
-Import memories from the dashboard paste box, through an agent's `bulk_remember`, or from a script with an Access service token:
+The easiest way to seed your vault is to ask your favorite connected agent to help—it can pull your existing saved memories or notes and import them for you with `bulk_remember` (with your OK first). You can also paste memories into the dashboard's **Import & Backup** tab, or import from a script with an Access service token:
 
 ```bash
 printf 'CF-Access-Client-Id: %s\nCF-Access-Client-Secret: %s\n' "$CF_ACCESS_CLIENT_ID" "$CF_ACCESS_CLIENT_SECRET" |
@@ -64,9 +64,9 @@ printf 'CF-Access-Client-Id: %s\nCF-Access-Client-Secret: %s\n' "$CF_ACCESS_CLIE
 
 Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) or `items` (strings or `{content, type?, source?, source_date?}`).
 
-## Connecting MCP clients
+## Installing & connecting your agents
 
-**Quickest:** give any agent `https://memory.example.com/connect` and ask it to follow the instructions there. It's plain markdown covering setup, standing instructions (for both memory and skills), and importing the host's saved memories (it holds no vault content; connecting still requires your OAuth approval).
+**Easiest way:** ask your favorite agent to help you install and connect Frank—just hand it `https://memory.example.com/connect` and tell it to follow the instructions there. It's a plain-markdown setup guide covering MCP installation, standing instructions (for both memory and skills), and importing that app's saved memories (it holds no vault content; connecting still requires your OAuth approval). Or set it up manually below:
 
 - **Endpoint:** `https://memory.example.com/mcp` (Streamable HTTP)
 - **Auth:** OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; 1-hour access tokens, 90-day refresh tokens). Every connected app can be revoked individually under **Connected apps** in the dashboard.
