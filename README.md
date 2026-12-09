@@ -1,10 +1,11 @@
 # Frank (File Repository for Archival Network Knowledge)
 
-One self-hosted, long-term memory vault for all your AI agents. Claude, ChatGPT, Cursor, Codex, and anything else that speaks MCP connect to the same vault — so what one agent learns about you and your projects, the next one can recall.
+One self-hosted, long-term memory and skills vault for all your AI agents. Claude, ChatGPT, Cursor, Codex, Antigravity, and anything else that speaks MCP connect to the same vault — so what one agent learns about you and your projects, and the reusable skills you curate, every other agent can use.
 
 You own it: it runs in your own Cloudflare account behind Cloudflare Access, with a web dashboard to review, edit, export, back up, or delete everything.
 
-- **For agents:** 14 MCP tools (`recall`, `remember`, `propose_memory`, `log_session`, `bulk_remember`, `forget`, `get_skill`, …), MCP resources (`memory://guide`, `memory://areas`), MCP Prompts for enabled skills, and an Operating Guide you control.
+- **For agents:** 14 MCP tools (`recall`, `remember`, `propose_memory`, `log_session`, `bulk_remember`, `forget`, `get_skill`, `propose_skill`, …), MCP resources (`memory://guide`, `memory://areas`), MCP Prompts for enabled skills, and an Operating Guide you control.
+- **Shared skills across agents:** curate `SKILL.md` playbooks once (paste, import/re-fetch from GitHub or HTTPS, or review agent-proposed skills via `propose_skill`). Enabled skills surface at the top of `get_operating_guide`, load on demand via `get_skill`, and register as MCP Prompts for slash-command pickers.
 - **For you:** an approval queue (or auto mode), undoable imports, near-duplicate and conflict detection, secret rejection, full backup/restore, and revocable per-app OAuth 2.1 connections.
 - **Automatic organization:** hybrid semantic + keyword search judged by Workers AI (Clef), with background area labeling, living area summaries, cross-area entity tags, and safe repeat merging.
 - **Cost:** personal use fits within Cloudflare's free tiers (Workers, SQLite Durable Objects, Vectorize, Workers AI, KV, and Access for up to 50 users). Check current limits for your account.
@@ -65,7 +66,7 @@ Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) 
 
 ## Connecting MCP clients
 
-**Quickest:** give any agent `https://memory.example.com/connect` and ask it to follow the instructions there. It's plain markdown covering setup, standing instructions, and importing the host's saved memories (it holds no vault content; connecting still requires your OAuth approval).
+**Quickest:** give any agent `https://memory.example.com/connect` and ask it to follow the instructions there. It's plain markdown covering setup, standing instructions (for both memory and skills), and importing the host's saved memories (it holds no vault content; connecting still requires your OAuth approval).
 
 - **Endpoint:** `https://memory.example.com/mcp` (Streamable HTTP)
 - **Auth:** OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; 1-hour access tokens, 90-day refresh tokens). Every connected app can be revoked individually under **Connected apps** in the dashboard.
@@ -105,6 +106,7 @@ Any MCP OAuth client works with the URL directly. For stdio-only clients, use `n
 ## Day-to-day basics
 
 - **Approval mode:** `review` (default) queues agent writes as `proposed` in your **Inbox**; `auto` stores writes as `active` immediately (`propose_memory` and `propose_skill` still queue for review). Secret-looking content is rejected in both modes.
+- **Skills:** manage reusable `SKILL.md` workflows in the **Skills** tab (paste directly or import/re-fetch from a GitHub or HTTPS URL). Enabled skills appear at the top of `get_operating_guide`, load on demand via `get_skill(slug)`, and expose slash-command MCP Prompts. Agent-proposed skills (`propose_skill`) always wait in your **Inbox** for approval, even in `auto` mode.
 - **Backup & restore:** **Download backup** (`GET /api/backup`, or `?embeddings=0` for a smaller file) saves the complete vault as one JSON file. **Restore from file** (`POST /api/restore`, `?replace=1` to overwrite a non-empty vault) restores everything in one transaction and rebuilds Vectorize in the background (reconnect OAuth apps afterward since grants live in KV).
 - **Local off-Cloudflare backups:** run `scripts/backup.sh` with an Access service token (`FM_URL=… CF_ACCESS_CLIENT_ID=… CF_ACCESS_CLIENT_SECRET=… scripts/backup.sh ~/backups`, optional `FM_INCLUDE_EMBEDDINGS=0`), and pair it with `scripts/prune-backups.sh ~/backups 30` in a local cron or `launchd` job.
 

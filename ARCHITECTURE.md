@@ -30,14 +30,14 @@ Recall is hybrid:
 ## MCP tools, resources & write quality check
 
 - **Tools (14):** `get_operating_guide`, `recall`, `remember`, `propose_memory`, `log_session`, `bulk_remember`, `list_memories`, `get_history`, `report_outcome`, `set_memory_area`, `refresh_area_summary`, `forget`, `get_skill`, `propose_skill`.
-- **Resources (2):** `memory://guide` (Operating Guide + approval mode + areas + enabled skills) and `memory://areas` (areas with descriptions, living summaries, and counts).
+- **Resources (2):** `memory://guide` (Operating Guide + approval mode + enabled skills catalog at the top + areas) and `memory://areas` (areas with descriptions, living summaries, and counts).
 - **Prompts:** every active, enabled skill is also registered as an MCP Prompt (with an optional `context` argument) for clients with slash-command prompt pickers.
 
 Notes on specific tools:
 - `recall`, `remember`, `propose_memory`, and `list_memories` take an optional `area`, though agents don't need to pass it — the vault labels memories and infers a question's area automatically.
 - `set_memory_area` and `refresh_area_summary` let agents re-file misfiled memories or refresh an area's living summary (and description) on request.
 - `log_session` accepts rough session recaps (up to 16 KB, no write-time quality gate, secrets still rejected) for background digestion into a quiet `staged_candidates` table. Candidates promote to your Inbox (`proposed`) only when `explicit_user` with score ≥ 6, when seen ≥ 2 times across sessions (hash or cosine ≥ 0.85), or when Clef flags a contradiction against an active memory.
-- **Skills** are stored separately from memories (never embedded, merged, or auto-activated): manage them in the **Skills** tab (paste `SKILL.md` or import from a GitHub/HTTPS URL). Agent-proposed skills via `propose_skill` always wait in your **Inbox** for review, even in `auto` mode.
+- **Skills** are stored separately from memories (never embedded, merged, or auto-activated): manage them in the **Skills** tab (paste `SKILL.md` or import/re-fetch from a GitHub/HTTPS URL). Enabled skills are cataloged at the top of `get_operating_guide` (and `memory://guide`) so agents check them before starting both personal and general tasks, loaded on demand via `get_skill(slug)` (or listed with no slug), and registered as MCP Prompts. Agent-proposed skills via `propose_skill` always wait in your **Inbox** for review, even in `auto` mode.
 
 ### Write-time quality check
 Before `remember` or `propose_memory` stores new wording, Workers AI (`QUALITY_MODEL`, Llama 3.3 70B) checks whether it is worth keeping:
