@@ -14,7 +14,11 @@ Originally inspired by [Notion's agent memory setup](https://developers.notion.c
 
 ## Setup
 
+Requires Node.js and a Cloudflare account (free tier is enough for personal use). Clone the repo and deploy it to your own Cloudflare account:
+
 ```bash
+git clone https://github.com/nmorton13/frank-memory.git
+cd frank-memory
 npm install
 npx wrangler login
 # Create a Vectorize index (e.g. frank-memory-index; must match index_name in wrangler.jsonc)
