@@ -239,6 +239,7 @@ describe("skills over MCP (tools, prompts, operating guide) and HTTP API", () =>
     const guideRes = await mcpRpc(w, app.access, "tools/call", { name: "get_operating_guide", arguments: {} });
     const guideText = guideRes.result.content[0].text as string;
     expect(guideText).toContain("Skills in this vault");
+    expect(guideText.indexOf("Skills in this vault")).toBeLessThan(guideText.indexOf("# Frank Memory: Agent Operating Guide"));
     expect(guideText).toContain("- reframe: Turn vague prompts into expert domain terms");
     expect(guideText).not.toContain("hidden-skill");
 
