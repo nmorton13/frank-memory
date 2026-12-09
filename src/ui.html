@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>frank-memory</title>
+<title>Frank — File Repository for Archival Network Knowledge</title>
 <style>
   :root {
     --bg:#fafafa; --card:#fff; --b:#e5e7eb; --t:#111827; --m:#6b7280; --a:#2563eb; --a-t:#fff;
@@ -24,6 +24,8 @@
   body { font: 14px/1.45 system-ui, -apple-system, sans-serif; margin: 0; color: var(--t); background: var(--bg); }
   header { display:flex; align-items:center; gap:.75rem; padding:.75rem 1.5rem; background:var(--card); border-bottom:1px solid var(--b); position:sticky; top:0; z-index:4; flex-wrap:wrap }
   header h1 { font-size:1.1rem; margin:0 } header .sp { flex:1 }
+  header .subtitle { color:var(--m); font-size:12px }
+  @media (max-width: 720px) { header .subtitle { display:none } }
   nav.tabs { display:flex; gap:.25rem; padding:0 1.5rem; background:var(--card); border-bottom:1px solid var(--b); position:sticky; top:51px; z-index:3; overflow-x:auto }
   nav.tabs button { border:0; border-bottom:2px solid transparent; border-radius:0; background:transparent; padding:.6rem .9rem; color:var(--m); font-weight:500; white-space:nowrap }
   nav.tabs button.active { color:var(--a); border-bottom-color:var(--a) }
@@ -64,7 +66,7 @@
 </head>
 <body>
 <header>
-  <h1>🧠 frank-memory</h1><span class="sp"></span>
+  <h1>🧠 Frank</h1><span class="subtitle">File Repository for Archival Network Knowledge</span><span class="sp"></span>
   <span id="counts" class="meta"></span>
   <label class="row">Approval
     <select id="mode"><option value="review">review</option><option value="auto">auto</option></select></label>
