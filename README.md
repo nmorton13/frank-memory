@@ -17,9 +17,12 @@ Originally inspired by [Notion's agent memory setup](https://developers.notion.c
 ```bash
 npm install
 npx wrangler login
-npx wrangler vectorize create <your-index-name> --dimensions=768 --metric=cosine  # e.g. frank-memory-index (match index_name in wrangler.jsonc)
-npx wrangler kv namespace create OAUTH_KV  # replace the id in wrangler.jsonc with the one it prints
-npx wrangler deploy                         # then set up Cloudflare Access below
+# Create a Vectorize index (e.g. frank-memory-index; must match index_name in wrangler.jsonc)
+npx wrangler vectorize create <your-index-name> --dimensions=768 --metric=cosine
+# Create the OAuth KV namespace and paste its printed id into wrangler.jsonc
+npx wrangler kv namespace create OAUTH_KV
+# Deploy, then set up Cloudflare Access below
+npx wrangler deploy
 ```
 
 Per-deployment settings are **Worker secrets** (`npx wrangler secret put <NAME>`), so nothing personal is committed:
@@ -52,6 +55,13 @@ npm run dev                      # http://localhost:8787, signed in as DEV_OWNER
 
 `DEV_OWNER_EMAIL` only applies to `localhost`/`127.0.0.1` and is ignored when `PUBLIC_URL` names a real domain (never set it as a Worker secret). Vectorize isn't supported locally, so local recall runs keyword-only unless you set `"remote": true` on the `vectorize` binding.
 
+## Installing & connecting your agents
+
+**Easiest way:** ask your favorite agent to help you install and connect Frank—just hand it `https://memory.example.com/connect` and tell it to follow the instructions there. It's a plain-markdown setup guide covering MCP installation (Claude, ChatGPT, Codex, Cursor, and other clients), standing instructions for memory and skills, and importing that app's saved memories. It holds no vault content, and connecting still requires your OAuth approval.
+
+- **Endpoint:** `https://memory.example.com/mcp` (Streamable HTTP; for stdio-only clients, use `npx mcp-remote https://memory.example.com/mcp`)
+- **Auth:** OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; 1-hour access tokens, 90-day refresh tokens). Leave OAuth client ID/secret blank—clients register themselves. Every connected app can be revoked individually under **Connected apps** in the dashboard.
+
 ### Seeding
 
 The easiest way to seed your vault is to ask your favorite connected agent to help—it can pull your existing saved memories or notes and import them for you with `bulk_remember` (with your OK first). You can also paste memories into the dashboard's **Import & Backup** tab, or import from a script with an Access service token:
@@ -63,13 +73,6 @@ printf 'CF-Access-Client-Id: %s\nCF-Access-Client-Secret: %s\n' "$CF_ACCESS_CLIE
 ```
 
 Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) or `items` (strings or `{content, type?, source?, source_date?}`).
-
-## Installing & connecting your agents
-
-**Easiest way:** ask your favorite agent to help you install and connect Frank—just hand it `https://memory.example.com/connect` and tell it to follow the instructions there. It's a plain-markdown setup guide covering MCP installation (Claude, ChatGPT, Codex, Cursor, and other clients), standing instructions for memory and skills, and importing that app's saved memories. It holds no vault content, and connecting still requires your OAuth approval.
-
-- **Endpoint:** `https://memory.example.com/mcp` (Streamable HTTP; for stdio-only clients, use `npx mcp-remote https://memory.example.com/mcp`)
-- **Auth:** OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; 1-hour access tokens, 90-day refresh tokens). Leave OAuth client ID/secret blank—clients register themselves. Every connected app can be revoked individually under **Connected apps** in the dashboard.
 
 ## Day-to-day basics
 
