@@ -262,7 +262,7 @@ export function buildMcpServer(vault: Vault, caller: McpCaller = {}) {
 
   server.registerTool("propose_skill", {
     title: "Propose skill",
-    description: t("Propose a new reusable skill (or an update to an existing skill slug) for {owner's} review. Use when a repeatable multi-step workflow or playbook emerges during a session, or when {owner} asks. Always lands in the Inbox as 'proposed' even in auto mode; briefly tell {owner} what you proposed and why so they can review and approve it."),
+    description: t("Propose a new reusable skill (or an update to an existing skill slug) for {owner's} review. Call proactively—without waiting to be asked—when a tricky multi-step setup/debugging playbook emerges, when you and {owner} iterate on a reusable workflow/rubric until it clicks, when you find a clear improvement to an existing skill, or when {owner} asks. Keep proposals concise, actionable, and harness-agnostic; skip routine one-off tasks. Always lands in the Inbox as 'proposed' even in auto mode; briefly tell {owner} what you proposed and why so they can review and approve it."),
     inputSchema: z.object({
       slug: z.string().min(1).max(MAX_SKILL_SLUG_LEN).describe("Lowercase kebab-case identifier, e.g. 'reframe' or 'compound-writing'"),
       name: z.string().min(1).max(MAX_SKILL_NAME_LEN).optional().describe("Human-readable skill title (defaults to slug)"),
