@@ -66,42 +66,10 @@ Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) 
 
 ## Installing & connecting your agents
 
-**Easiest way:** ask your favorite agent to help you install and connect Frank—just hand it `https://memory.example.com/connect` and tell it to follow the instructions there. It's a plain-markdown setup guide covering MCP installation, standing instructions (for both memory and skills), and importing that app's saved memories (it holds no vault content; connecting still requires your OAuth approval). Or set it up manually below:
+**Easiest way:** ask your favorite agent to help you install and connect Frank—just hand it `https://memory.example.com/connect` and tell it to follow the instructions there. It's a plain-markdown setup guide covering MCP installation (Claude, ChatGPT, Codex, Cursor, and other clients), standing instructions for memory and skills, and importing that app's saved memories. It holds no vault content, and connecting still requires your OAuth approval.
 
-- **Endpoint:** `https://memory.example.com/mcp` (Streamable HTTP)
-- **Auth:** OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; 1-hour access tokens, 90-day refresh tokens). Every connected app can be revoked individually under **Connected apps** in the dashboard.
-
-### Claude (claude.ai / Claude Desktop)
-Settings → **Connectors** → **Add custom connector** → Name `frank-memory`, URL `https://memory.example.com/mcp` → **Add** → **Connect** → sign in and **Approve**. Leave OAuth client ID/secret blank.
-
-### Claude Code
-```bash
-claude mcp add --transport http --scope user frank-memory https://memory.example.com/mcp
-```
-Then run `/mcp` in Claude Code → **frank-memory** → **Authenticate**.
-
-### OpenAI Codex (CLI, IDE extension, ChatGPT desktop app)
-Add to `~/.codex/config.toml` (or run `codex mcp add frank-memory --url https://memory.example.com/mcp`):
-```toml
-[mcp_servers.frank-memory]
-url = "https://memory.example.com/mcp"
-```
-Then authenticate:
-```bash
-codex mcp login frank-memory
-codex mcp list
-```
-
-### Cursor (`~/.cursor/mcp.json`)
-```json
-{ "mcpServers": { "frank-memory": { "url": "https://memory.example.com/mcp" } } }
-```
-Click the **Needs login** button to complete OAuth.
-
-### Other clients (`mcp-remote`, MCP Inspector, …)
-Any MCP OAuth client works with the URL directly. For stdio-only clients, use `npx mcp-remote https://memory.example.com/mcp`. *(ChatGPT web custom connectors depend on plan and developer mode.)*
-
-**Verifying OAuth:** connect an app, confirm its tools work, then revoke it under **Connected apps** and confirm it's prompted to sign in again.
+- **Endpoint:** `https://memory.example.com/mcp` (Streamable HTTP; for stdio-only clients, use `npx mcp-remote https://memory.example.com/mcp`)
+- **Auth:** OAuth 2.1 + PKCE (auto-discovered via `/.well-known/oauth-protected-resource/mcp`; 1-hour access tokens, 90-day refresh tokens). Leave OAuth client ID/secret blank—clients register themselves. Every connected app can be revoked individually under **Connected apps** in the dashboard.
 
 ## Day-to-day basics
 
