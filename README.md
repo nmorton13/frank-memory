@@ -10,7 +10,7 @@ You own it: it runs in your own Cloudflare account behind Cloudflare Access, wit
 - **Automatic organization:** hybrid semantic + keyword search judged by Workers AI (Clef), with background area labeling, living area summaries, cross-area entity tags, and safe repeat merging.
 - **Cost:** personal use fits within Cloudflare's free tiers (Workers, SQLite Durable Objects, Vectorize, Workers AI, KV, and Access for up to 50 users). Check current limits for your account.
 
-Inspired by [Notion's agent memory setup](https://developers.notion.com/prompts/setup), built as a self-hosted vault. For deep internals (models, recall scoring, areas, thresholds, background jobs, and the full HTTP API), see [ARCHITECTURE.md](ARCHITECTURE.md).
+Originally inspired by [Notion's agent memory setup](https://developers.notion.com/prompts/setup), but I wanted something I fully owned and could shape around how I work and think—so I built it as a self-hosted vault on my own Cloudflare account. For deep internals (models, recall scoring, skills, areas, thresholds, background jobs, and the full HTTP API), see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Setup
 
