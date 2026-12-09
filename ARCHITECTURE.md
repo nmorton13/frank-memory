@@ -1,6 +1,6 @@
-# frank-memory Architecture & Internals
+# Frank — Architecture & Internals
 
-This document covers how `frank-memory` works under the hood — models, recall scoring, areas, deduplication, background jobs, retention, and the HTTP API. For setup and connecting MCP clients, see [README.md](README.md).
+This document covers how **Frank** (*File Repository for Archival Network Knowledge*) works under the hood — models, recall scoring, areas, deduplication, background jobs, retention, and the HTTP API. For setup and connecting MCP clients, see [README.md](README.md).
 
 ## Stack & models
 

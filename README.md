@@ -1,4 +1,4 @@
-# frank-memory
+# Frank (File Repository for Archival Network Knowledge)
 
 One self-hosted, long-term memory vault for all your AI agents. Claude, ChatGPT, Cursor, Codex, and anything else that speaks MCP connect to the same vault — so what one agent learns about you and your projects, the next one can recall.
 
