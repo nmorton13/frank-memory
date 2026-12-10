@@ -1,11 +1,12 @@
 // Area management: rule-based & background labeling, alias learning, living summaries, and owner actions.
 import type { Env } from "../env";
 import {
-  AI_TIMEOUT_MS, aliasOf, AREA_ALIAS_SIM, AREA_MIN_MEMORIES, AREA_MODEL, AREA_SUMMARY_MIN_MEMORIES,
+  AI_TIMEOUT_MS, aliasOf, AREA_ALIAS_SIM, AREA_MIN_MEMORIES, AREA_SUMMARY_MIN_MEMORIES,
   areaConfirmPrompt, AreaDef, areaDescriptionPrompt, areaLabelPrompt, areaPreferencePrompt,
-  areaSummaryPrompt, chatText, cleanAreaSummary, closestArea, normalizeArea, parseAreaNames,
-  pickArea, resolveArea, SUMMARY_MODEL, withTimeout,
+  areaSummaryPrompt, cleanAreaSummary, closestArea, normalizeArea, parseAreaNames,
+  pickArea, resolveArea,
 } from "../helpers";
+import { runChat } from "./ai";
 import { embedTexts } from "./index-sync";
 import { deleteJob, enqueueHashJob, failJob, hasJob } from "./jobs";
 import { AREA_JOB_BATCH, AREA_JOB_MAX_ATTEMPTS, audit, getMemory, getSetting, now, setSetting } from "./types";
@@ -123,11 +124,13 @@ export function relabelAreas(sql: SqlStorage, run: string) {
 
 async function askAreaModel(deps: AreaDeps, m: { content: string; type: string }, areas: AreaDef[]): Promise<string[]> {
   const described = deps.sql.exec(`SELECT name, description FROM areas ORDER BY name`).toArray() as { name: string; description: string }[];
-  const r = await withTimeout(deps.env.AI.run(AREA_MODEL as any, {
-    messages: [{ role: "user", content: areaLabelPrompt(m, described.length ? described : areas.map((a) => ({ name: a.name, description: "" }))) }],
-    max_tokens: 40, temperature: 0,
-  }), AI_TIMEOUT_MS, "area model");
-  const names = parseAreaNames(chatText(r));
+  const text = await runChat(deps.env, "chat", {
+    prompt: areaLabelPrompt(m, described.length ? described : areas.map((a) => ({ name: a.name, description: "" }))),
+    maxTokens: 40,
+    timeoutMs: AI_TIMEOUT_MS,
+    label: "area model",
+  });
+  const names = parseAreaNames(text);
   if (!names) throw new Error("area model gave no usable answer");
   return names;
 }
@@ -135,10 +138,13 @@ async function askAreaModel(deps: AreaDeps, m: { content: string; type: string }
 async function confirmArea(deps: AreaDeps, m: { content: string; type: string }, area: string): Promise<boolean> {
   const a = deps.sql.exec(`SELECT name, description FROM areas WHERE name = ?`, area).toArray()[0] as { name: string; description: string };
   const prompt = m.type === "preference" ? areaPreferencePrompt(m.content, a) : areaConfirmPrompt(m.content, a);
-  const r = await withTimeout(deps.env.AI.run(AREA_MODEL as any, {
-    messages: [{ role: "user", content: prompt }], max_tokens: 5, temperature: 0,
-  }), AI_TIMEOUT_MS, "area model");
-  const answer = chatText(r).toLowerCase();
+  const text = await runChat(deps.env, "chat", {
+    prompt,
+    maxTokens: 5,
+    timeoutMs: AI_TIMEOUT_MS,
+    label: "area model",
+  });
+  const answer = text.toLowerCase();
   if (!/^(yes|no)\b/.test(answer)) throw new Error("area model gave no usable answer");
   return answer.startsWith("yes");
 }
@@ -174,10 +180,13 @@ async function describeAreas(deps: AreaDeps) {
       const samples = deps.sql.exec(`SELECT content FROM memories WHERE area = ? AND status IN ('active','proposed') ORDER BY updated_at DESC LIMIT 8`, name)
         .toArray().map((r) => r.content as string);
       try {
-        const r = await withTimeout(deps.env.AI.run(AREA_MODEL as any, {
-          messages: [{ role: "user", content: areaDescriptionPrompt(name, samples) }], max_tokens: 60, temperature: 0,
-        }), AI_TIMEOUT_MS, "area model");
-        description = chatText(r).split("\n")[0].replace(/^["']|["']$/g, "").slice(0, 200);
+        const text = await runChat(deps.env, "chat", {
+          prompt: areaDescriptionPrompt(name, samples),
+          maxTokens: 60,
+          timeoutMs: AI_TIMEOUT_MS,
+          label: "area model",
+        });
+        description = text.split("\n")[0].replace(/^["']|["']$/g, "").slice(0, 200);
       } catch (e) { console.warn("area description failed:", (e as Error).message); }
       if (!description) continue;
     }
@@ -268,11 +277,13 @@ export async function summarizeAreas(deps: Pick<AreaDeps, "sql" | "env">, onlyAr
       continue;
     }
     try {
-      const r = await withTimeout(env.AI.run(SUMMARY_MODEL as any, {
-        messages: [{ role: "user", content: areaSummaryPrompt(a.name, a.description, mems) }],
-        max_tokens: 450, temperature: 0,
-      }), AI_TIMEOUT_MS, "area summary");
-      const summary = cleanAreaSummary(chatText(r));
+      const text = await runChat(env, "chat", {
+        prompt: areaSummaryPrompt(a.name, a.description, mems),
+        maxTokens: 450,
+        timeoutMs: AI_TIMEOUT_MS,
+        label: "area summary",
+      });
+      const summary = cleanAreaSummary(text);
       if (!summary) continue;
       sql.exec(`UPDATE areas SET summary = ?, summary_updated_at = ?, summary_dirty = 0 WHERE name = ?`, summary, now(), a.name);
       updated++;

@@ -41,6 +41,8 @@ export const RESTORE_CLEARED_TABLES = [...RESTORE_GUARDED_TABLES, ...RESTORE_CLE
 export interface BackupDeps {
   sql: SqlStorage;
   ctx: DurableObjectState;
+  embedModel?: string;
+  strictEmbedDims?: boolean;
   getOperatingGuide: () => Promise<{ content: string; version: number; updated_at: string }>;
   getSettings: () => Promise<unknown>;
   scheduleAlarm: () => Promise<void>;
@@ -67,7 +69,7 @@ export async function backupVault(deps: BackupDeps, opts: { embeddings?: boolean
   const all = (q: string) => deps.sql.exec(q).toArray() as any[];
   const withEmbeddings = opts.embeddings !== false;
   return {
-    format: BACKUP_FORMAT, version: BACKUP_VERSION, exported_at: now(), embed_model: EMBED_MODEL,
+    format: BACKUP_FORMAT, version: BACKUP_VERSION, exported_at: now(), embed_model: deps.embedModel ?? EMBED_MODEL,
     guide: await deps.getOperatingGuide(),
     guide_history: all(`SELECT version, content, updated_at, actor FROM guide_history ORDER BY id`),
     settings: Object.fromEntries(all(`SELECT key, value FROM settings`).filter((r) => !LOCAL_SETTINGS.includes(r.key)).map((r) => [r.key, r.value])),
@@ -91,13 +93,17 @@ export async function restoreVault(deps: BackupDeps, input: unknown, opts: { rep
   const parsed = parseBackup(input);
   if ("error" in parsed) return { ok: false, error: parsed.error };
   const b = parsed.backup;
-  const sameModel = b.embed_model === EMBED_MODEL;
+  const activeModel = deps.embedModel ?? EMBED_MODEL;
+  const sameModel = b.embed_model === activeModel;
+  const strictDims = deps.strictEmbedDims !== false;
+  const validVec = (buf: ArrayBuffer | null) =>
+    buf && buf.byteLength > 0 && buf.byteLength % 4 === 0 && (!strictDims || buf.byteLength === EMBED_DIMS * 4) ? buf : null;
   let memories: (Omit<typeof b.memories[number], "embedding"> & { embedding: ArrayBuffer | null })[];
   try {
     memories = await Promise.all(b.memories.map(async (m) => {
       const hash = await contentHash(m.content);
       const buf = sameModel && m.embedding && m.embedded_hash === hash && m.content_hash === hash ? base64ToBuffer(m.embedding) : null;
-      return { ...m, content_hash: hash, embedding: buf?.byteLength === EMBED_DIMS * 4 ? buf : null };
+      return { ...m, content_hash: hash, embedding: validVec(buf) };
     }));
   } catch {
     return { ok: false, error: "backup contains invalid base64 embedding data" };

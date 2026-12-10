@@ -1,10 +1,11 @@
 // Background repeat-merging: find near-repeat pairs, verify with MERGE_MODEL + Clef contradiction lock, merge & undo.
 import type { Env } from "../env";
 import {
-  AI_TIMEOUT_MS, chatText, cleanMerged, CLEF_MIN_CONFLICT, contentHash, cosine, isNothingMissing, isYes,
-  looksLikeSecret, lostDetails, MAX_CONTENT_LEN, MERGE_MIN_SIM, MERGE_MODEL, mergeCheckPrompt, mergePrompt,
-  sameFactPrompt, withTimeout,
+  AI_TIMEOUT_MS, cleanMerged, CLEF_MIN_CONFLICT, contentHash, cosine, isNothingMissing, isYes,
+  looksLikeSecret, lostDetails, MAX_CONTENT_LEN, MERGE_MIN_SIM, mergeCheckPrompt, mergePrompt,
+  sameFactPrompt,
 } from "../helpers";
+import { runChat } from "./ai";
 import { labelArea } from "./areas";
 import { deferJob, deleteJob, dueJobs, enqueueHashJob, enqueueIndexJobs, failJob, hasJob } from "./jobs";
 import { judgeConflicts } from "./recall";
@@ -45,9 +46,8 @@ function closestRepeat(sql: SqlStorage, m: MergeRow): MergeRow | null {
 }
 
 async function askMerge(deps: MergeDeps, a: MergeRow, b: MergeRow): Promise<string | null> {
-  const ask = async (content: string, max: number) => chatText(await withTimeout(deps.env.AI.run(MERGE_MODEL as any, {
-    messages: [{ role: "user", content }], max_tokens: max, temperature: 0,
-  }), AI_TIMEOUT_MS, "merge model"));
+  const ask = async (content: string, max: number) =>
+    runChat(deps.env, "merge", { prompt: content, maxTokens: max, timeoutMs: AI_TIMEOUT_MS, label: "merge model" });
   const same = await ask(sameFactPrompt(a.type, a.content, b.content), 5);
   if (!same) throw new Error("merge model gave no answer");
   if (!isYes(same)) return null;

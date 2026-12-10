@@ -25,6 +25,15 @@ export function devOwner(req: Request, env: Env): string | null {
   return email;
 }
 
+/**
+ * Local development only: allow localhost /mcp calls without OAuth when LOCAL_MCP_NO_AUTH is "1" or "true".
+ * Guarded by devOwner(), so it never applies off localhost or when PUBLIC_URL names a real domain.
+ */
+export function localMcpNoAuth(req: Request, env: Env): boolean {
+  const flag = env.LOCAL_MCP_NO_AUTH?.trim().toLowerCase();
+  return (flag === "1" || flag === "true") && !!devOwner(req, env);
+}
+
 /** True when some sign-in method is available for this request (otherwise the owner routes refuse to serve). */
 export function signInConfigured(req: Request, env: Env): boolean {
   return accessConfigured(env) || !!devOwner(req, env);

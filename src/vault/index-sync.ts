@@ -1,23 +1,19 @@
-// Embeddings and durable Vectorize index synchronization.
+// Embeddings and durable Vectorize / SQLite index synchronization.
 import type { Env } from "../env";
-import { AI_TIMEOUT_MS, chunk, VECTORIZE_TIMEOUT_MS, withTimeout } from "../helpers";
+import { chunk, VECTORIZE_TIMEOUT_MS, withTimeout } from "../helpers";
+import { runEmbed, useSqliteVectors } from "./ai";
 import { deleteJob, dueJobs, failJob, hasJob } from "./jobs";
-import { EMBED_MODEL, INDEX_BATCH } from "./types";
+import { INDEX_BATCH } from "./types";
 
-/** Embed texts; returns null (never throws) if Workers AI is unavailable. */
+/** Embed texts; returns null (never throws) if the AI backend is unavailable. */
 export async function embedTexts(env: Env, texts: string[]): Promise<number[][] | null> {
-  try {
-    const out: number[][] = [];
-    for (const part of chunk(texts, 50)) {
-      const r = (await withTimeout(env.AI.run(EMBED_MODEL as any, { text: part }), AI_TIMEOUT_MS, "embedding")) as { data?: number[][] };
-      if (!r?.data || r.data.length !== part.length) return null;
-      out.push(...r.data);
-    }
-    return out;
-  } catch (e) {
-    console.warn("embedding unavailable:", (e as Error).message);
-    return null;
+  const out: number[][] = [];
+  for (const part of chunk(texts, 50)) {
+    const vecs = await runEmbed(env, part);
+    if (!vecs || vecs.length !== part.length) return null;
+    out.push(...vecs);
   }
+  return out;
 }
 
 export async function syncIndexJobs(
@@ -57,14 +53,16 @@ export async function syncIndexJobs(
           new Float32Array(vecs[i]).buffer, u.hash, u.id, u.hash);
       });
     }
-    const ready = upserts.filter((u) => u.vec);
-    for (const part of chunk(ready, 500)) {
-      try { await withTimeout(env.VECTORIZE.upsert(part.map((u) => ({ id: u.id, values: u.vec!, metadata: { type: u.type, status: u.status } }))), VECTORIZE_TIMEOUT_MS, "vectorize upsert"); }
-      catch (e) { for (const u of part) errors.set(u.id, `vectorize upsert failed: ${(e as Error).message}`); }
-    }
-    for (const part of chunk(deletes, 500)) {
-      try { await withTimeout(env.VECTORIZE.deleteByIds(part.map((j) => j.target_id)), VECTORIZE_TIMEOUT_MS, "vectorize delete"); }
-      catch (e) { for (const j of part) errors.set(j.target_id, `vectorize delete failed: ${(e as Error).message}`); }
+    if (!useSqliteVectors(env) && env.VECTORIZE) {
+      const ready = upserts.filter((u) => u.vec);
+      for (const part of chunk(ready, 500)) {
+        try { await withTimeout(env.VECTORIZE.upsert(part.map((u) => ({ id: u.id, values: u.vec!, metadata: { type: u.type, status: u.status } }))), VECTORIZE_TIMEOUT_MS, "vectorize upsert"); }
+        catch (e) { for (const u of part) errors.set(u.id, `vectorize upsert failed: ${(e as Error).message}`); }
+      }
+      for (const part of chunk(deletes, 500)) {
+        try { await withTimeout(env.VECTORIZE.deleteByIds(part.map((j) => j.target_id)), VECTORIZE_TIMEOUT_MS, "vectorize delete"); }
+        catch (e) { for (const j of part) errors.set(j.target_id, `vectorize delete failed: ${(e as Error).message}`); }
+      }
     }
   } finally {
     for (const j of jobs) indexing.delete(j.target_id);

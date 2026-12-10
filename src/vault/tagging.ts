@@ -1,6 +1,7 @@
 // Lightweight cross-area entity tagging: background extraction via TAG_MODEL and memory_tags index management.
 import type { Env } from "../env";
-import { AI_TIMEOUT_MS, chatText, normalizeTagList, ownerTagBlocklist, parseTags, TAG_MODEL, tagExtractPrompt, withTimeout } from "../helpers";
+import { AI_TIMEOUT_MS, normalizeTagList, ownerTagBlocklist, parseTags, tagExtractPrompt } from "../helpers";
+import { runChat } from "./ai";
 import { deleteJob, dueJobs, enqueueHashJob, failJob } from "./jobs";
 import { audit, TAG_JOB_BATCH, TAG_JOB_MAX_ATTEMPTS } from "./types";
 
@@ -48,11 +49,13 @@ export async function tagInBackground(sql: SqlStorage, env: Env): Promise<number
       continue;
     }
     try {
-      const r = await withTimeout(env.AI.run(TAG_MODEL as any, {
-        messages: [{ role: "user", content: tagExtractPrompt(m.content as string, known, env.OWNER_NAME) }],
-        max_tokens: 60, temperature: 0,
-      }), AI_TIMEOUT_MS, "tag model");
-      const tags = parseTags(chatText(r), exclude);
+      const text = await runChat(env, "chat", {
+        prompt: tagExtractPrompt(m.content as string, known, env.OWNER_NAME),
+        maxTokens: 60,
+        timeoutMs: AI_TIMEOUT_MS,
+        label: "tag model",
+      });
+      const tags = parseTags(text, exclude);
       if (!tags) throw new Error("tag model gave no usable answer");
       const cur = sql.exec(`SELECT content_hash, status FROM memories WHERE id = ?`, id).toArray()[0];
       if (cur && cur.content_hash === hash && (cur.status === "active" || cur.status === "proposed")) {

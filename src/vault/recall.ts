@@ -1,13 +1,14 @@
 // Hybrid semantic + keyword recall, Clef relevance/conflict judging, MMR diversity, and area/general budget loading.
 import type { Env } from "../env";
 import {
-  applyMmr, AREA_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, AREA_BONUS, AreaDef, areasNamedIn, chunk,
-  CLEF_MAX, CLEF_MIN_RELEVANCE, CLEF_MODEL, CLEF_SEMANTIC_CANDIDATES, CLEF_TIMEOUT_MS, conflictQuestion, cosine,
+  applyMmr, AREA_ALL_BUDGET_TOKENS, AREA_ALL_MAX_MEMORIES, AREA_BONUS, AreaDef, areasNamedIn,
+  CLEF_MAX, CLEF_MIN_RELEVANCE, CLEF_SEMANTIC_CANDIDATES, cosine,
   dominantArea, GENERAL_ALL_BUDGET_TOKENS, GENERAL_PREFS_BUDGET_TOKENS, GENERAL_PREFS_MAX_MEMORIES,
-  keywordStrengths, MIN_SEMANTIC_SIM, normalizeArea, outcomePenalty, parseStoredTags, PROJECT_STALE_DAYS,
-  relevanceQuestion, repoFromSource, resolveArea, sanitizeFtsQuery, scoreRecallHit, slimMemory, tagsNamedIn, TYPE_ORDER,
+  keywordStrengths, normalizeArea, outcomePenalty, parseStoredTags, PROJECT_STALE_DAYS,
+  repoFromSource, resolveArea, sanitizeFtsQuery, scoreRecallHit, slimMemory, tagsNamedIn, TYPE_ORDER,
   VECTORIZE_TIMEOUT_MS, withTimeout,
 } from "../helpers";
+import { minSemanticSim, runJudgeConflicts, runJudgeRelevance, useSqliteVectors } from "./ai";
 import { areaDefs } from "./areas";
 import { embedTexts } from "./index-sync";
 import { listKnownTags } from "./tagging";
@@ -188,34 +189,47 @@ export async function searchMemories(
     return !!m && allowed(m);
   };
 
+  const minSim = minSemanticSim(deps.env);
   let semantic: string[] = []; let semanticOk = false;
   const sims = new Map<string, number>();
   const qv = await embedTexts(deps.env, [query]);
   if (qv) {
-    try {
-      const res = await withTimeout(deps.env.VECTORIZE.query(qv[0], { topK: 100, returnMetadata: "none" }), VECTORIZE_TIMEOUT_MS, "vectorize query");
-      for (const m of res.matches) sims.set(m.id, m.score);
+    if (useSqliteVectors(deps.env)) {
+      const vecWhere = ["embedding IS NOT NULL", "embedded_hash = content_hash"];
+      const vecArgs: unknown[] = [];
+      if (input.type) { vecWhere.push("type = ?"); vecArgs.push(input.type); }
+      if (input.status) { vecWhere.push("status = ?"); vecArgs.push(input.status); }
+      else vecWhere.push("status IN ('active','proposed')");
+      for (const r of deps.sql.exec(`SELECT id, embedding FROM memories WHERE ${vecWhere.join(" AND ")}`, ...vecArgs)) {
+        sims.set(r.id as string, cosine(qv[0], new Float32Array(r.embedding as ArrayBuffer)));
+      }
       semanticOk = true;
-    } catch (e) { console.warn("vectorize query failed:", (e as Error).message); }
-    const since = new Date(Date.now() - FRESH_WINDOW_MS).toISOString();
-    for (const r of deps.sql.exec(`SELECT id, embedding, content_hash, embedded_hash FROM memories
-        WHERE updated_at >= ? OR id IN (SELECT target_id FROM jobs WHERE kind = 'index') LIMIT 2000`, since)) {
-      const id = r.id as string;
-      if (r.embedding && r.embedded_hash === r.content_hash) sims.set(id, cosine(qv[0], new Float32Array(r.embedding as ArrayBuffer)));
-      else sims.delete(id);
-    }
-    if (input.area) {
-      const areaWhere = ["area = ?", "embedding IS NOT NULL", "embedded_hash = content_hash"];
-      const areaArgs: unknown[] = [input.area];
-      if (input.type) { areaWhere.push("type = ?"); areaArgs.push(input.type); }
-      if (input.status) { areaWhere.push("status = ?"); areaArgs.push(input.status); }
-      else areaWhere.push("status IN ('active','proposed')");
-      for (const r of deps.sql.exec(`SELECT id, embedding FROM memories WHERE ${areaWhere.join(" AND ")} ORDER BY updated_at DESC LIMIT 500`, ...areaArgs)) {
+    } else if (deps.env.VECTORIZE) {
+      try {
+        const res = await withTimeout(deps.env.VECTORIZE.query(qv[0], { topK: 100, returnMetadata: "none" }), VECTORIZE_TIMEOUT_MS, "vectorize query");
+        for (const m of res.matches) sims.set(m.id, m.score);
+        semanticOk = true;
+      } catch (e) { console.warn("vectorize query failed:", (e as Error).message); }
+      const since = new Date(Date.now() - FRESH_WINDOW_MS).toISOString();
+      for (const r of deps.sql.exec(`SELECT id, embedding, content_hash, embedded_hash FROM memories
+          WHERE updated_at >= ? OR id IN (SELECT target_id FROM jobs WHERE kind = 'index') LIMIT 2000`, since)) {
         const id = r.id as string;
-        if (!sims.has(id)) sims.set(id, cosine(qv[0], new Float32Array(r.embedding as ArrayBuffer)));
+        if (r.embedding && r.embedded_hash === r.content_hash) sims.set(id, cosine(qv[0], new Float32Array(r.embedding as ArrayBuffer)));
+        else sims.delete(id);
+      }
+      if (input.area) {
+        const areaWhere = ["area = ?", "embedding IS NOT NULL", "embedded_hash = content_hash"];
+        const areaArgs: unknown[] = [input.area];
+        if (input.type) { areaWhere.push("type = ?"); areaArgs.push(input.type); }
+        if (input.status) { areaWhere.push("status = ?"); areaArgs.push(input.status); }
+        else areaWhere.push("status IN ('active','proposed')");
+        for (const r of deps.sql.exec(`SELECT id, embedding FROM memories WHERE ${areaWhere.join(" AND ")} ORDER BY updated_at DESC LIMIT 500`, ...areaArgs)) {
+          const id = r.id as string;
+          if (!sims.has(id)) sims.set(id, cosine(qv[0], new Float32Array(r.embedding as ArrayBuffer)));
+        }
       }
     }
-    semantic = [...sims.entries()].filter(([id, v]) => v >= MIN_SEMANTIC_SIM && eligible(id))
+    semantic = [...sims.entries()].filter(([id, v]) => v >= minSim && eligible(id))
       .sort((a, b) => b[1] - a[1]).slice(0, 20).map(([id]) => id);
   }
   let keywordRows: { id: string; bm25: number }[] = [];
@@ -293,7 +307,7 @@ export async function searchMemories(
           const penalty = outcomePenalty(m.helpful_count, m.harmful_count);
           const adjusted = Math.max(0, p - penalty);
           const matched: RecallHit["matched"] = [];
-          if ((sims.get(id) ?? 0) >= MIN_SEMANTIC_SIM) matched.push("semantic");
+          if ((sims.get(id) ?? 0) >= minSim) matched.push("semantic");
           if (keyword.has(id)) matched.push("keyword");
           if (tagMatched.has(id)) matched.push("tag");
           const similarity = sims.has(id) ? Number(sims.get(id)!.toFixed(4)) : undefined;
@@ -347,44 +361,9 @@ export async function searchMemories(
 }
 
 export async function judgeRelevance(env: Env, query: string, ms: Memory[]): Promise<Map<string, number> | null> {
-  if (!ms.length) return new Map();
-  try {
-    const r = (await withTimeout(env.AI.run(CLEF_MODEL as any, {
-      model: "clef",
-      state: { question: query, memories: Object.fromEntries(ms.map((m, i) => [`m${i}`, m.content])) },
-      questions: Object.fromEntries(ms.map((_, i) => [`m${i}`, { type: "noul", instructions: relevanceQuestion(`m${i}`) }])),
-    }), CLEF_TIMEOUT_MS, "clef")) as { answers?: Record<string, { noul?: unknown }> };
-    const out = new Map<string, number>();
-    for (const [i, m] of ms.entries()) {
-      const p = r?.answers?.[`m${i}`]?.noul;
-      if (typeof p !== "number") throw new Error("clef gave no answer");
-      out.set(m.id, p);
-    }
-    return out;
-  } catch (e) {
-    console.warn("clef unavailable, recall uses scoring:", (e as Error).message);
-    return null;
-  }
+  return runJudgeRelevance(env, query, ms);
 }
 
 export async function judgeConflicts(env: Env, pairs: { a: string; b: string }[]): Promise<number[] | null> {
-  try {
-    const out: number[] = [];
-    for (const part of chunk(pairs, CLEF_MAX)) {
-      const r = (await withTimeout(env.AI.run(CLEF_MODEL as any, {
-        model: "clef",
-        state: { pairs: Object.fromEntries(part.map((p, i) => [`p${i}`, { memory_a: p.a, memory_b: p.b }])) },
-        questions: Object.fromEntries(part.map((_, i) => [`p${i}`, { type: "noul", instructions: conflictQuestion(`p${i}`) }])),
-      }), CLEF_TIMEOUT_MS, "clef")) as { answers?: Record<string, { noul?: unknown }> };
-      for (const i of part.keys()) {
-        const p = r?.answers?.[`p${i}`]?.noul;
-        if (typeof p !== "number") throw new Error("clef gave no answer");
-        out.push(p);
-      }
-    }
-    return out;
-  } catch (e) {
-    console.warn("clef unavailable, similar import items stay flagged:", (e as Error).message);
-    return null;
-  }
+  return runJudgeConflicts(env, pairs);
 }

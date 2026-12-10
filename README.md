@@ -85,16 +85,29 @@ FM_URL=https://memory.example.com scripts/doctor.sh
 
 `wrangler.jsonc` disables `workers.dev` and preview URLs by default so all traffic goes through your Access-protected custom domain.
 
-### Local dev
+### Local dev & 100% local mode
 
 ```bash
 # Copy the example file and set DEV_OWNER_EMAIL to your email
 cp .dev.vars.example .dev.vars
-# Starts on http://localhost:8787, signed in as DEV_OWNER_EMAIL
+# Standard Wrangler dev on http://localhost:8787 (signed in as DEV_OWNER_EMAIL)
 npm run dev
 ```
 
-`DEV_OWNER_EMAIL` only applies to `localhost`/`127.0.0.1` and is ignored when `PUBLIC_URL` names a real domain (never set it as a Worker secret). Vectorize isn't supported locally, so local recall runs keyword-only unless you set `"remote": true` on the `vectorize` binding.
+`DEV_OWNER_EMAIL` only applies to `localhost`/`127.0.0.1` and is ignored when `PUBLIC_URL` names a real domain (never set it as a Worker secret).
+
+To run **100% locally without a Cloudflare account** (using SQLite cosine vector search + any local OpenAI-compatible model server like Ollama, LM Studio, `llama-server`, RapidMLX, or Splash):
+
+1. Uncomment `AI_BASE_URL` (and model names, or per-role `EMBED_BASE_URL` / `CHAT_BASE_URL` / `QUALITY_BASE_URL` / `MERGE_BASE_URL` / `JUDGE_BASE_URL`) in `.dev.vars`.
+2. Optionally set `JUDGE_BACKEND=llm` (default locally), `reranker` (for `/v1/rerank` servers like `llama-server --reranking`), or `off`.
+3. Optionally set `LOCAL_MCP_NO_AUTH=1` to let local MCP clients connect directly to `http://localhost:8787/mcp` without OAuth (strictly localhost-only).
+4. Start with its own persisted local state:
+
+```bash
+npm run dev:local
+```
+
+This uses `wrangler.local-only.jsonc` (no `vectorize` or `ai` bindings, persists SQLite + KV under `.wrangler/state-local`) and leaves your production `wrangler.jsonc` untouched.
 
 ## Installing & connecting your agents
 
