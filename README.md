@@ -122,6 +122,8 @@ Start local Frank on `http://localhost:8787`:
 
 ```bash
 npm run dev:local
+# Or store the SQLite/KV state outside the repo (recommended for daily use):
+FRANK_STATE_DIR="$HOME/.frank/state" npm run dev:local
 ```
 
 - **Mix & match servers:** Override `EMBED_BASE_URL`, `CHAT_BASE_URL`, `QUALITY_BASE_URL`, `MERGE_BASE_URL`, or `JUDGE_BASE_URL` (and matching `*_MODEL` vars) independently if you run different models on different ports. See [.dev.vars.example](.dev.vars.example).

@@ -4,7 +4,7 @@
   "description": "Self-hosted shared memory and skills vault for AI agents (Cloudflare Worker + Durable Object + Vectorize + MCP)",
   "scripts": {
     "dev": "wrangler dev",
-    "dev:local": "wrangler dev -c wrangler.local-only.jsonc --persist-to .wrangler/state-local",
+    "dev:local": "wrangler dev -c wrangler.local-only.jsonc --persist-to \"${FRANK_STATE_DIR:-.wrangler/state-local}\"",
     "deploy": "wrangler deploy",
     "deploy:dry": "wrangler deploy --dry-run --outdir dist",
     "typecheck": "tsc --noEmit",
