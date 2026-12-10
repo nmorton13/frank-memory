@@ -287,15 +287,19 @@ export async function runJudgeRelevance(
         aiTimeoutMs(env, CLEF_TIMEOUT_MS),
         "reranker",
       );
-      const list = Array.isArray(r?.results) ? r.results : Array.isArray(r) ? r : null;
+      const list = Array.isArray(r?.results) ? r.results : Array.isArray(r?.data) ? r.data : Array.isArray(r) ? r : null;
       if (!list) throw new Error("reranker gave no results");
-      const out = new Map<string, number>();
+      const parsed: { idx: number; raw: number }[] = [];
       for (const item of list) {
         const idx = Number(item?.index);
         const raw = Number(item?.relevance_score ?? item?.score);
-        if (!Number.isInteger(idx) || idx < 0 || idx >= ms.length || !Number.isFinite(raw)) continue;
-        // Cross-encoders return either [0, 1] probabilities or raw logits; map logits via sigmoid if outside [0, 1].
-        const prob = raw >= 0 && raw <= 1 ? raw : 1 / (1 + Math.exp(-raw));
+        if (Number.isInteger(idx) && idx >= 0 && idx < ms.length && Number.isFinite(raw)) parsed.push({ idx, raw });
+      }
+      // Cross-encoders return either [0, 1] probabilities or raw logits; if any score is outside [0, 1], apply sigmoid to the whole batch.
+      const isLogits = parsed.some((p) => p.raw < 0 || p.raw > 1);
+      const out = new Map<string, number>();
+      for (const { idx, raw } of parsed) {
+        const prob = isLogits ? 1 / (1 + Math.exp(-raw)) : raw;
         out.set(ms[idx].id, clamp01(prob));
       }
       if (out.size !== ms.length) {

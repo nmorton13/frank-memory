@@ -104,8 +104,8 @@ describe("OpenAI-compatible embed, chat, llm judge, and reranker calls", () => {
     vi.stubGlobal("fetch", async (url: string | URL) => {
       const u = String(url);
       if (u.endsWith("/rerank")) {
-        // One probability in [0,1] and one raw logit (+4.0 -> sigmoid ~0.982)
-        return new Response(JSON.stringify({ results: [{ index: 0, relevance_score: 0.12 }, { index: 1, relevance_score: 4.0 }] }));
+        // Raw cross-encoder logits (like llama-server bge-reranker-v2-m3): -6.0 -> ~0.002, +4.0 -> ~0.982
+        return new Response(JSON.stringify({ results: [{ index: 0, relevance_score: -6.0 }, { index: 1, relevance_score: 4.0 }] }));
       }
       return new Response(JSON.stringify({ choices: [{ message: { content: '{"p0": 0.91}' } }] }));
     });
@@ -121,7 +121,7 @@ describe("OpenAI-compatible embed, chat, llm judge, and reranker calls", () => {
       { id: "m_a", content: "Likes coffee" },
       { id: "m_b", content: "Uses a MacBook Pro" },
     ]);
-    expect(rel?.get("m_a")).toBeCloseTo(0.12, 3);
+    expect(rel?.get("m_a")).toBeLessThan(0.01);
     expect(rel?.get("m_b")).toBeGreaterThan(0.95);
 
     const conf = await runJudgeConflicts(env, [{ a: "Internet is 1 Gbps", b: "Internet is 2 Gbps" }]);
