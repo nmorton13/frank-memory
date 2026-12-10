@@ -28,8 +28,8 @@ Originally inspired by [Notion's agent memory setup](https://developers.notion.c
 Requires Node.js, a Cloudflare account (free tier is enough for personal use), and a domain on Cloudflare for Cloudflare Access sign-in. Clone the repo and deploy it to your own Cloudflare account:
 
 ```bash
-git clone https://github.com/nmorton13/frank-memory.git
-cd frank-memory
+git clone https://github.com/nmorton13/frank.git
+cd frank
 npm install
 npx wrangler login
 
