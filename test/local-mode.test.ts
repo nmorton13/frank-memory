@@ -151,6 +151,17 @@ describe("localMcpNoAuth guard", () => {
         PUBLIC_URL: "https://memory.example.com",
       } as Env),
     ).toBe(false);
+
+    // Private Tailscale Serve hostname explicitly opted in via DEV_ALLOWED_HOSTS
+    const tsReq = new Request("https://my-mac.tail1234.ts.net/mcp");
+    const tsEnv = {
+      DEV_OWNER_EMAIL: "me@example.com",
+      DEV_ALLOWED_HOSTS: "my-mac.tail1234.ts.net",
+      PUBLIC_URL: "https://my-mac.tail1234.ts.net",
+      LOCAL_MCP_NO_AUTH: "1",
+    } as Env;
+    expect(localMcpNoAuth(tsReq, tsEnv)).toBe(true);
+    expect(localMcpNoAuth(remoteReq, tsEnv)).toBe(false);
   });
 });
 

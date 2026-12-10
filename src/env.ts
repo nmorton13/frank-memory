@@ -21,7 +21,9 @@ export interface Env {
   ACCESS_SERVICE_TOKENS?: string;
   /** Local development only: treat localhost requests as this owner, since Access can't sit in front of localhost. */
   DEV_OWNER_EMAIL?: string;
-  /** Local development only ("1" or "true"): allow localhost /mcp calls without OAuth (requires DEV_OWNER_EMAIL and no non-local PUBLIC_URL). */
+  /** Local development only: optional comma-separated extra hostnames (e.g. Tailscale Serve `mac.tail1234.ts.net`) trusted for DEV_OWNER_EMAIL and LOCAL_MCP_NO_AUTH. Never set on a public Worker. */
+  DEV_ALLOWED_HOSTS?: string;
+  /** Local development only ("1" or "true"): allow local /mcp calls without OAuth (requires DEV_OWNER_EMAIL). */
   LOCAL_MCP_NO_AUTH?: string;
   /** Owner's name shown to agents and on the approval page, e.g. "Sam". Defaults to "the vault owner". */
   OWNER_NAME?: string;

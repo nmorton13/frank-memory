@@ -9,19 +9,24 @@ import type { Env } from "./env";
 export type Caller = { kind: "owner" | "script"; name: string };
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-const isLocal = (url: string) => {
-  try { return LOCAL_HOSTS.has(new URL(url).hostname); } catch { return false; }
-};
+function isLocal(url: string, env?: Env): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (LOCAL_HOSTS.has(host)) return true;
+    const extra = env?.DEV_ALLOWED_HOSTS?.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean) ?? [];
+    return extra.includes(host);
+  } catch { return false; }
+}
 
 /**
- * DEV_OWNER_EMAIL, when this is a localhost request to a local configuration. A deployed Worker is only
- * reached through its real hostname, never localhost; as a second guard it's ignored when PUBLIC_URL names a
- * non-local origin.
+ * DEV_OWNER_EMAIL, when this is a localhost (or DEV_ALLOWED_HOSTS, e.g. private Tailscale Serve) request
+ * to a local configuration. A deployed Worker is only reached through its real hostname, never localhost;
+ * as a second guard it's ignored when PUBLIC_URL names a non-local origin.
  */
 export function devOwner(req: Request, env: Env): string | null {
   const email = env.DEV_OWNER_EMAIL?.trim();
-  if (!email || !isLocal(req.url)) return null;
-  if (env.PUBLIC_URL?.trim() && !isLocal(env.PUBLIC_URL.trim())) return null;
+  if (!email || !isLocal(req.url, env)) return null;
+  if (env.PUBLIC_URL?.trim() && !isLocal(env.PUBLIC_URL.trim(), env)) return null;
   return email;
 }
 

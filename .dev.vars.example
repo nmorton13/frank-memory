@@ -1,8 +1,12 @@
 DEV_OWNER_EMAIL=you@example.com
 
 # --- Optional: 100% local mode (`npm run dev:local`) ---
-# Allow localhost MCP clients to connect to http://localhost:8787/mcp without OAuth (localhost only):
+# Allow local MCP clients to connect to http://localhost:8787/mcp without OAuth (omit or set 0 to use local OAuth 2.1):
 # LOCAL_MCP_NO_AUTH=1
+# Optional: expose privately over Tailscale Serve (`tailscale serve --bg http://127.0.0.1:8787`):
+# DEV_ALLOWED_HOSTS=your-mac.your-tailnet.ts.net
+# MCP_ALLOWED_HOSTNAMES=your-mac.your-tailnet.ts.net
+# PUBLIC_URL=https://your-mac.your-tailnet.ts.net
 
 # Local vector search (auto-enabled by `wrangler.local-only.jsonc` when VECTORIZE is omitted):
 # VECTOR_BACKEND=sqlite
