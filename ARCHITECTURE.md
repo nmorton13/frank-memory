@@ -102,7 +102,7 @@ After each active write or import, a background job looks for the most similar o
 
 ## History retention
 
-A daily Durable Object alarm removes history past its configured retention period in the dashboard's **History** section (`0` = keep forever; **Clean up now** runs immediately):
+A daily Durable Object alarm removes history past its configured retention period in the dashboard's **Settings & Guide → History, Staleness & Search Index** section (`0` = keep forever; **Clean up now** runs immediately):
 - **Superseded** memories: 365 days after replacement.
 - **Rejected** memories and skills: 30 days (for rejected memories, the content hash is kept as an exclusion so the same text isn't re-imported).
 - **Audit log** entries: 365 days.

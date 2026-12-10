@@ -22,6 +22,7 @@
   //                          defaults to the origin each request arrives on
   //   ACCESS_TEAM_DOMAIN, ACCESS_AUD, ACCESS_ALLOWED_EMAILS   required: Cloudflare Access is the only sign-in (see README)
   //   ACCESS_SERVICE_TOKENS  optional Access service-token client IDs that scripts (backups) may use on /api/*
+  //   OWNER_NAME             optional name shown to agents and on the approval page (defaults to "the vault owner")
   //   DEV_OWNER_EMAIL        local dev only (.dev.vars): sign localhost requests in as this owner
   //   MCP_ALLOWED_HOSTNAMES  optional extra hostnames for /mcp (comma list)
   // Attach a custom domain in the dashboard (Worker > Settings > Domains & Routes).

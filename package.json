@@ -1,7 +1,7 @@
 {
   "name": "frank-memory",
   "version": "1.0.0",
-  "description": "Self-hosted shared memory vault for AI agents (Cloudflare Worker + Durable Object + Vectorize + MCP)",
+  "description": "Self-hosted shared memory and skills vault for AI agents (Cloudflare Worker + Durable Object + Vectorize + MCP)",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

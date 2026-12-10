@@ -12,49 +12,86 @@ You own it: it runs in your own Cloudflare account behind Cloudflare Access, wit
 
 Originally inspired by [Notion's agent memory setup](https://developers.notion.com/prompts/setup), but I wanted something I fully owned and could shape around how I work and think—so I built it as a self-hosted vault on my own Cloudflare account. For deep internals (models, recall scoring, skills, areas, thresholds, background jobs, and the full HTTP API), see [ARCHITECTURE.md](ARCHITECTURE.md).
 
+![Frank dashboard — Inbox showing pending memory and skill approvals](assets/dashboard-inbox.png)
+
+<details>
+<summary>More screenshots: Memories &amp; Skills tabs</summary>
+
+![Frank dashboard — Memories tab with hybrid search, areas, and tags](assets/dashboard-memories.png)
+
+![Frank dashboard — Skills tab with reusable SKILL.md playbooks](assets/dashboard-skills.png)
+
+</details>
+
 ## Setup
 
-Requires Node.js and a Cloudflare account (free tier is enough for personal use). Clone the repo and deploy it to your own Cloudflare account:
+Requires Node.js, a Cloudflare account (free tier is enough for personal use), and a domain on Cloudflare for Cloudflare Access sign-in. Clone the repo and deploy it to your own Cloudflare account:
 
 ```bash
 git clone https://github.com/nmorton13/frank-memory.git
 cd frank-memory
 npm install
 npx wrangler login
-# Create a Vectorize index (e.g. frank-memory-index; must match index_name in wrangler.jsonc)
-npx wrangler vectorize create <your-index-name> --dimensions=768 --metric=cosine
+
+# Create the Vectorize index (matches index_name in wrangler.jsonc; edit wrangler.jsonc if you pick a different name)
+npx wrangler vectorize create frank-memory-index --dimensions=768 --metric=cosine
+
 # Create the OAuth KV namespace and paste its printed id into wrangler.jsonc
 npx wrangler kv namespace create OAUTH_KV
-# Deploy, then set up Cloudflare Access below
-npx wrangler deploy
+
+# Deploy to your custom domain (or attach one later under Worker → Settings → Domains & Routes)
+npx wrangler deploy --domain memory.example.com
 ```
 
-Per-deployment settings are **Worker secrets** (`npx wrangler secret put <NAME>`), so nothing personal is committed:
-
-| Secret | Description |
-|---|---|
-| `PUBLIC_URL` | Canonical origin, e.g. `https://memory.example.com`. OAuth issuer, MCP resource id, and the only host `/mcp` accepts. |
-| `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `ACCESS_ALLOWED_EMAILS` | Required. Cloudflare Access sign-in (below). |
-| `ACCESS_SERVICE_TOKENS` | Optional. Comma-separated Access service token Client IDs allowed on `/api/*` for scripts (`backup.sh`, `fm.mjs`, `doctor.sh`). Cannot approve apps or open the dashboard. |
-| `OWNER_NAME` | Your name shown to agents and on the approval page (defaults to `"the vault owner"`). |
-| `MCP_ALLOWED_HOSTNAMES` | Optional extra hostnames for `/mcp` (comma list). |
-
-**Custom domain:** run `npx wrangler deploy --domain memory.example.com` once (or add it under Worker → Settings → Domains & Routes), then set `PUBLIC_URL` to `https://memory.example.com`. `wrangler.jsonc` disables `workers.dev` and preview URLs by default; to use `workers.dev` instead, set `"workers_dev": true` and skip `PUBLIC_URL`.
-
-### Sign-in (Cloudflare Access)
+### 1. Sign-in (Cloudflare Access)
 
 The UI (`/`), JSON API (`/api/*`), and OAuth approval page sit behind Cloudflare Access (Google, GitHub, or emailed code). The Worker verifies the Access JWT itself and refuses unauthenticated requests.
 
 1. Zero Trust → Access → Applications → **Add** → **Self-hosted**. Name it `frank-memory`, set the domain to your custom domain with no path, and add an **Allow** policy for your email.
-2. Add a second self-hosted application with a **Bypass** → Everyone policy for the agent/public paths: `mcp`, `token`, `register`, `.well-known`, `health`, and `connect`. (`/mcp` stays protected by OAuth in the Worker; the others hold no vault content.)
-3. Copy the first app's **Application Audience (AUD) tag**, then set `ACCESS_TEAM_DOMAIN` (`https://<team>.cloudflareaccess.com`), `ACCESS_AUD`, and `ACCESS_ALLOWED_EMAILS`.
-4. *(Optional, for scripts)* Zero Trust → Access → **Service credentials** → create a service token, add a **Service Auth** policy for it on the first app, and put its Client ID in `ACCESS_SERVICE_TOKENS`.
+2. Add a second self-hosted application with a **Bypass** → Everyone policy for the agent/public paths (add one public hostname per path on the same app): `mcp`, `token`, `register`, `.well-known`, `health`, and `connect`. (`/mcp` stays protected by OAuth in the Worker; the others hold no vault content.)
+3. Copy the first app's **Application Audience (AUD) tag** and your team domain (`https://<team>.cloudflareaccess.com`) for the secrets below.
+4. *(Optional, for scripts)* Zero Trust → Access → **Service credentials** → create a service token, add a **Service Auth** policy for it on the first app, and keep its Client ID for `ACCESS_SERVICE_TOKENS`.
+
+### 2. Worker secrets
+
+Per-deployment settings are stored as **Worker secrets** (`npx wrangler secret put <NAME>`), so nothing personal is committed:
+
+| Secret | Required | Description |
+|---|---|---|
+| `PUBLIC_URL` | Recommended | Canonical origin, e.g. `https://memory.example.com`. OAuth issuer, MCP resource id, and the only host `/mcp` accepts. |
+| `ACCESS_TEAM_DOMAIN` | Required | Your Cloudflare Access team domain, e.g. `https://<team>.cloudflareaccess.com`. |
+| `ACCESS_AUD` | Required | Application Audience (AUD) tag from your first Access application above. |
+| `ACCESS_ALLOWED_EMAILS` | Required | Your email address (or comma-separated emails) allowed to open the dashboard and approve apps. |
+| `OWNER_NAME` | Optional | Your name shown to agents and on the approval page (defaults to `"the vault owner"`). |
+| `ACCESS_SERVICE_TOKENS` | Optional | Comma-separated Access service token Client IDs allowed on `/api/*` for scripts (`backup.sh`, `fm.mjs`, `doctor.sh`). Cannot approve apps or open the dashboard. |
+| `MCP_ALLOWED_HOSTNAMES` | Optional | Extra hostnames for `/mcp` (comma list). |
+
+```bash
+npx wrangler secret put PUBLIC_URL
+npx wrangler secret put ACCESS_TEAM_DOMAIN
+npx wrangler secret put ACCESS_AUD
+npx wrangler secret put ACCESS_ALLOWED_EMAILS
+# Optional:
+npx wrangler secret put OWNER_NAME
+```
+
+### 3. Verify your deployment
+
+Run `scripts/doctor.sh` against your custom domain to verify `/health`, `/connect`, OAuth discovery, Access protection on `/`, and OAuth enforcement on `/mcp`:
+
+```bash
+FM_URL=https://memory.example.com scripts/doctor.sh
+```
+
+`wrangler.jsonc` disables `workers.dev` and preview URLs by default so all traffic goes through your Access-protected custom domain.
 
 ### Local dev
 
 ```bash
-cp .dev.vars.example .dev.vars   # set DEV_OWNER_EMAIL
-npm run dev                      # http://localhost:8787, signed in as DEV_OWNER_EMAIL
+# Copy the example file and set DEV_OWNER_EMAIL to your email
+cp .dev.vars.example .dev.vars
+# Starts on http://localhost:8787, signed in as DEV_OWNER_EMAIL
+npm run dev
 ```
 
 `DEV_OWNER_EMAIL` only applies to `localhost`/`127.0.0.1` and is ignored when `PUBLIC_URL` names a real domain (never set it as a Worker secret). Vectorize isn't supported locally, so local recall runs keyword-only unless you set `"remote": true` on the `vectorize` binding.
@@ -71,9 +108,16 @@ npm run dev                      # http://localhost:8787, signed in as DEV_OWNER
 The easiest way to seed your vault is to ask your favorite connected agent to help—it can pull your existing saved memories or notes and import them for you with `bulk_remember` (with your OK first). You can also paste memories into the dashboard's **Import & Backup** tab, or import from a script with an Access service token:
 
 ```bash
-printf 'CF-Access-Client-Id: %s\nCF-Access-Client-Secret: %s\n' "$CF_ACCESS_CLIENT_ID" "$CF_ACCESS_CLIENT_SECRET" |
-  curl -X POST "https://memory.example.com/api/bulk" -H @- -H 'content-type: application/json' \
-    --data "$(python3 -c 'import json,sys;print(json.dumps({"text":open(sys.argv[1]).read(),"source":"chatgpt-export"}))' memories.md)"
+# Imports a local file (e.g. memories.md) using an Access service token (requires python3)
+PAYLOAD=$(python3 -c '
+import json, sys
+print(json.dumps({"text": open(sys.argv[1]).read(), "source": "chatgpt-export"}))
+' memories.md)
+
+printf 'CF-Access-Client-Id: %s\nCF-Access-Client-Secret: %s\n' \
+  "$CF_ACCESS_CLIENT_ID" "$CF_ACCESS_CLIENT_SECRET" |
+  curl -X POST "https://memory.example.com/api/bulk" \
+    -H @- -H 'content-type: application/json' --data "$PAYLOAD"
 ```
 
 Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) or `items` (strings or `{content, type?, source?, source_date?}`).
@@ -87,17 +131,15 @@ Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) 
 
 ## Scripts
 
+Shell scripts (`backup.sh`, `prune-backups.sh`, `claude-session-hook.sh`) also use `python3` (and `curl` for `backup.sh`/`doctor.sh`).
+
 - `npm run dev` / `npm run deploy` / `npm run deploy:dry` — local dev and Cloudflare Workers deploy
-- `npm run typecheck` / `npm test` / `npm run test:stress` — typecheck, unit/integration suite, and ~840-memory stress test
+- `npm run typecheck` / `npm test` / `npm run test:stress` / `npm run doctor` — typecheck, unit/integration suite, ~840-memory stress test, and local/live doctor checks
 - `scripts/fm.mjs` — zero-dep `--json` CLI for `recall`, `remember`, `session -`, and `doctor` (uses `FM_URL` + Access service token)
 - `scripts/claude-session-hook.sh` — optional async, fail-open Claude Code `SessionEnd` hook piping stripped transcripts to `fm session -`
 - `scripts/backup.sh` — download and validate a full backup (`FM_INCLUDE_EMBEDDINGS=0` omits embeddings)
 - `scripts/prune-backups.sh` — delete `frank-memory-backup-*.json{,.gz,.enc}` files past a retention window (default 30 days, minimum 1)
-- `scripts/doctor.sh` — run vault health diagnostics against a deployed instance
-
-## Architecture & internals
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full technical design: Workers AI models, hybrid recall and Clef judging, MCP tools/resources, write-time quality checks, automatic areas and recall token budgets, deduplication/merge thresholds, history retention, durable indexing, and the HTTP API reference.
+- `scripts/doctor.sh` — run local config/typecheck checks and, when `FM_URL` is set, live deployment diagnostics
 
 ## License
 
