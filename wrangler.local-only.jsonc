@@ -1,0 +1,15 @@
+{
+  // 100% local Wrangler config: runs without a Cloudflare account, Vectorize, or Workers AI.
+  // Omits `global_fetch_strictly_public` so the Worker can call local model servers on 127.0.0.1/localhost.
+  // Configure local model endpoints in `.dev.vars` (see `.dev.vars.example`) and run `npm run dev:local`.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "frank-local",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "MEMORY_VAULT", "class_name": "MemoryVault" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MemoryVault"] }],
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "local-oauth-kv" }]
+}

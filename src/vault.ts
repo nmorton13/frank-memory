@@ -2,11 +2,12 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
 import { defaultGuide } from "./guide";
 import {
-  Backup, chatText, contentHash, AREA_SUMMARY_MIN_MEMORIES, fillOwner, isMemoryType, looksLikeSecret,
+  Backup, contentHash, AREA_SUMMARY_MIN_MEMORIES, fillOwner, isMemoryType, looksLikeSecret,
   MAX_CONTENT_LEN, MAX_GUIDE_LEN, MemoryStatus, MemoryType, metadataProblem, namesNoOne, normalizeArea,
-  normalizeTag, parseQuality, parseRetentionDays, PROJECT_STALE_DAYS, QUALITY_MODEL, QUALITY_TIMEOUT_MS,
-  qualityPrompt, Retention, RETENTION_DEFAULTS, RETENTION_KEYS, retentionCutoff, sha256Hex, withTimeout,
+  normalizeTag, parseQuality, parseRetentionDays, PROJECT_STALE_DAYS, QUALITY_TIMEOUT_MS,
+  qualityPrompt, Retention, RETENTION_DEFAULTS, RETENTION_KEYS, retentionCutoff, sha256Hex,
 } from "./helpers";
+import { backendSummary, resolveAiTarget, runChat, useSqliteVectors } from "./vault/ai";
 import {
   audit, CLEANUP_EVERY_MS, COLS, findByHash, FORGET_PAGE, getMemory, getSetting, hydrateMemory,
   isExcluded, ListFilters, Memory, newId, now, PHRASE_MATCH, setSetting,
@@ -315,11 +316,13 @@ export class MemoryVault extends DurableObject<Env> {
   private async qualityProblem(content: string, type: string): Promise<string | null> {
     if (namesNoOne(content)) return "It opens with a pronoun and names no one, so later readers can't tell who or what it is about.";
     try {
-      const r = await withTimeout(this.env.AI.run(QUALITY_MODEL as any, {
-        messages: [{ role: "user", content: qualityPrompt({ content, type }, this.env.OWNER_NAME?.trim() || "the vault owner") }],
-        max_tokens: 120, temperature: 0,
-      }), QUALITY_TIMEOUT_MS, "quality check");
-      const v = parseQuality(chatText(r));
+      const text = await runChat(this.env, "quality", {
+        prompt: qualityPrompt({ content, type }, this.env.OWNER_NAME?.trim() || "the vault owner"),
+        maxTokens: 120,
+        timeoutMs: QUALITY_TIMEOUT_MS,
+        label: "quality check",
+      });
+      const v = parseQuality(text);
       return v?.verdict === "reject" ? v.reason : null;
     } catch { return null; }
   }
@@ -827,6 +830,8 @@ export class MemoryVault extends DurableObject<Env> {
   private backupDeps() {
     return {
       sql: this.sql, ctx: this.ctx,
+      embedModel: resolveAiTarget(this.env, "embed").model,
+      strictEmbedDims: !useSqliteVectors(this.env),
       getOperatingGuide: () => this.getOperatingGuide(),
       getSettings: () => this.getSettings(),
       scheduleAlarm: () => this.scheduleAlarm(),
@@ -876,6 +881,7 @@ export class MemoryVault extends DurableObject<Env> {
   private diagnosticsDeps(): DiagnosticsDeps {
     return {
       sql: this.sql,
+      backend: backendSummary(this.env),
       getSettings: () => this.getSettings(),
       scheduleAlarm: () => this.scheduleAlarm(),
     };

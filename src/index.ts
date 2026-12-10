@@ -2,7 +2,7 @@ import OAuthProvider, { GrantType, OAuthError } from "@cloudflare/workers-oauth-
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import type { Env } from "./env";
-import { resolveCaller, signInConfigured } from "./auth";
+import { localMcpNoAuth, resolveCaller, signInConfigured } from "./auth";
 import { fetchSkillUrl, fillOwner, intParam, isHttpUrl, normalizeSkillSourceUrl, parseSkillMarkdown, SKILL_STATUSES, type SkillStatus } from "./helpers";
 import { connectInstructions } from "./connect";
 import { defaultGuide } from "./guide";
@@ -415,7 +415,16 @@ function getProvider(env: Env, req: Request): OAuthProvider<Env> {
 }
 
 export default {
-  fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (new URL(req.url).pathname === "/mcp" && localMcpNoAuth(req, env)) {
+      const vault = vaultStub(env);
+      const skills = await vault.listActiveSkillSummaries();
+      const allowedHostnames = mcpAllowedHostnames(env);
+      return createMcpHandler(() => buildMcpServer(vault, { client: "local-dev", ownerName: env.OWNER_NAME, skills }), {
+        route: "/mcp",
+        ...(allowedHostnames?.length ? { allowedHostnames } : {}),
+      })(req, env, ctx);
+    }
     return getProvider(env, req).fetch(req, env, ctx);
   },
 } satisfies ExportedHandler<Env>;

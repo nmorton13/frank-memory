@@ -4,8 +4,9 @@ This document covers how **Frank** (*File Repository for Archival Network Knowle
 
 ## Stack & models
 
-Everything runs in your Cloudflare account:
+Frank runs in two modes from the same codebase — **Cloudflare** (default, via `wrangler.jsonc`) or **100% local** (via `wrangler.local-only.jsonc` + `.dev.vars`):
 
+### Cloudflare mode (default)
 - **OAuth 2.1** (`@cloudflare/workers-oauth-provider`, state in KV `OAUTH_KV`) protects `/mcp`: every app gets its own revocable tokens.
 - **Cloudflare Access** is the only way into the UI at `/`, JSON at `/api/*`, and the app-approval page. There is no shared vault password or static token.
 - **Worker** (TypeScript) handles routing: the UI at `/`, JSON at `/api/*`, and MCP at `/mcp`.
@@ -15,6 +16,17 @@ Everything runs in your Cloudflare account:
 - **Workers AI** `@cf/cloudflare/clef`, a decision model that returns probabilities instead of text, judges which memories answer an agent's recall and whether similar memories contradict each other.
 - **Workers AI** `@cf/meta/llama-3.3-70b-instruct-fp8-fast` runs the write-time quality gate and merges memories that repeat the same fact in the background.
 - **MCP**: a stateless Streamable HTTP server via the Agents SDK `createMcpHandler` (`agents/mcp/server`, MCP SDK v2 `@modelcontextprotocol/server`).
+
+### Local mode (`npm run dev:local`)
+All AI and vector calls go through [src/vault/ai.ts](src/vault/ai.ts), switching cleanly by environment variables (no Cloudflare account required):
+- **Vector search (`VECTOR_BACKEND=sqlite`, auto-enabled when `VECTORIZE` is omitted):** Embeddings are stored in SQLite (any dimension works) and scored directly via in-memory `cosine()` during recall, skipping Vectorize sync.
+- **Embeddings & chat (`AI_BASE_URL` + optional per-role `EMBED_BASE_URL`, `CHAT_BASE_URL`, `QUALITY_BASE_URL`, `MERGE_BASE_URL`, `JUDGE_BASE_URL` and `*_MODEL` overrides):** Calls any OpenAI-compatible `/v1/embeddings` and `/v1/chat/completions` server (Ollama, LM Studio, `llama-server`, vLLM, etc.). Strips `<think>...</think>` blocks from reasoning models and forwards optional `AI_REASONING_EFFORT` (e.g. `none`) and `AI_TIMEOUT_MS`.
+- **Judge (`JUDGE_BACKEND=clef | llm | reranker | off`):**
+  - `reranker` calls `${JUDGE_BASE_URL}/rerank` (e.g. `llama-server --reranking` with `bge-reranker-v2-m3`, applying batch sigmoid normalization when logits fall outside `[0, 1]`) for fast recall relevance, and falls back to `CHAT_MODEL` for contradiction checks.
+  - `llm` sends batched JSON probability prompts to `JUDGE_MODEL` (60 candidates/batch) for both relevance and contradictions.
+  - `off` skips judging and relies on hybrid cosine + FTS5 BM25 scoring.
+- **Local auth & Tailscale Serve:** `DEV_OWNER_EMAIL` signs in `localhost`/`127.0.0.1` (and any hostname explicitly listed in `DEV_ALLOWED_HOSTS`, e.g. a private `tailscale serve` `.ts.net` hostname). Optional `LOCAL_MCP_NO_AUTH=1` bypasses OAuth for `/mcp` on those trusted local hosts only.
+- **Portable backups:** `backupVault` stamps the active `embed_model`, and `restoreVault` preserves vectors when models match (enforcing 768 dims only on Vectorize) or automatically queues background re-embedding when moving between Cloudflare and a different local embedding model.
 
 ## Hybrid recall & Clef judging
 
@@ -124,7 +136,7 @@ Active and proposed memories are never removed.
 
 All `/api/*` routes require Cloudflare Access identity (your browser session or an allowed `ACCESS_SERVICE_TOKENS` service token). `/health` and `/connect` are public.
 
-- **Health & diagnostics:** `GET /health` · `GET /connect` · `GET /api/health` (`?strict=1`) · `GET /api/doctor` · `POST /api/doctor/repair` · `POST /api/cleanup`
+- **Health & diagnostics:** `GET /health` · `GET /connect` · `GET /api/health` (`?strict=1`, includes active `backend: { vector, ai, judge }`) · `GET /api/doctor` · `POST /api/doctor/repair` · `POST /api/cleanup`
 - **Guide & settings:** `GET/PUT /api/guide` · `GET /api/guide/default` · `GET /api/guide/versions/:version` · `GET/PUT /api/settings`
 - **Memories:** `GET/POST /api/memories` (`?area=`, `general`, `?tag=`, `?conflicts=1`, `?flagged=1`, `?stale=1`) · `PATCH/DELETE /api/memories/:id` · `GET /api/memories/:id/history` · `POST /api/memories/:id/{approve,reject,forget,touch,evergreen,outcome,conflict}` (`approve?supersede_similar=1`) · `POST /api/memories/:id/area` · `GET /api/recall?q=` (`&area=`, `&complete=1`, `&explain=1`)
 - **Sessions & staging:** `GET/POST /api/sessions` · `GET /api/staged` · `POST /api/staged/:id/promote`

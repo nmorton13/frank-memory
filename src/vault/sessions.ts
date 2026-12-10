@@ -1,11 +1,12 @@
 // Session capture, background digest, surprisal fast-track, staging, and promotion.
 import type { Env } from "../env";
 import {
-  AI_TIMEOUT_MS, AREA_MODEL, bestMatch, chatText, CLEF_MIN_CONFLICT, contentHash, cosine,
+  AI_TIMEOUT_MS, bestMatch, CLEF_MIN_CONFLICT, contentHash, cosine,
   looksLikeSecret, MAX_CONTENT_LEN, MAX_SESSION_LEN, metadataProblem,
   parseDigestCandidates, SESSION_CONFLICT_SIM, SESSION_DROP_SIM, SESSION_STAGE_SIM,
-  sessionDigestPrompt, unitVector, withTimeout,
+  sessionDigestPrompt, unitVector,
 } from "../helpers";
+import { runChat } from "./ai";
 import { embedTexts } from "./index-sync";
 import { deleteJob, dueJobs, enqueueHashJob, failJob } from "./jobs";
 import { judgeConflicts } from "./recall";
@@ -131,11 +132,12 @@ async function digestOne(deps: SessionDeps, sessionId: string, jobHash: string |
   const text = row.content as string;
   let raw: string;
   try {
-    const r = await withTimeout(deps.env.AI.run(AREA_MODEL as any, {
-      messages: [{ role: "user", content: sessionDigestPrompt(text) }],
-      max_tokens: 1200, temperature: 0,
-    }), AI_TIMEOUT_MS, "session digest");
-    raw = chatText(r);
+    raw = await runChat(deps.env, "chat", {
+      prompt: sessionDigestPrompt(text),
+      maxTokens: 1200,
+      timeoutMs: AI_TIMEOUT_MS,
+      label: "session digest",
+    });
   } catch (e) {
     const next = attempts + 1;
     const { gaveUp } = failJob(deps.sql, "session_digest", sessionId, next, (e as Error).message, {

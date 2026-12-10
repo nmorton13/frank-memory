@@ -2,15 +2,15 @@
 
 One self-hosted, long-term memory and skills vault for all your AI agents. Claude, ChatGPT, Cursor, Codex, Antigravity, and anything else that speaks MCP connect to the same vault — so what one agent learns about you and your projects, and the reusable skills you curate, every other agent can use.
 
-You own it: it runs in your own Cloudflare account behind Cloudflare Access, with a web dashboard to review, edit, export, back up, or delete everything.
+You own it: run it **in your own Cloudflare account** behind Cloudflare Access, or **100% locally** with SQLite vector search and local models (Ollama, LM Studio, `llama-server`, or any OpenAI-compatible server) — with the same web dashboard to review, edit, export, back up, or delete everything.
 
 - **For agents:** 14 MCP tools (`recall`, `remember`, `propose_memory`, `log_session`, `bulk_remember`, `forget`, `get_skill`, `propose_skill`, …), MCP resources (`memory://guide`, `memory://areas`), MCP Prompts for enabled skills, and an Operating Guide you control.
 - **Shared skills across agents:** curate `SKILL.md` playbooks once (paste, import/re-fetch from GitHub or HTTPS, or review agent-proposed skills via `propose_skill`). Enabled skills surface at the top of `get_operating_guide`, load on demand via `get_skill`, and register as MCP Prompts for slash-command pickers.
-- **For you:** an approval queue (or auto mode), undoable imports, near-duplicate and conflict detection, secret rejection, full backup/restore, and revocable per-app OAuth 2.1 connections.
-- **Automatic organization:** hybrid semantic + keyword search judged by Workers AI (Clef), with background area labeling, living area summaries, cross-area entity tags, and safe repeat merging.
-- **Cost:** personal use fits within Cloudflare's free tiers (Workers, SQLite Durable Objects, Vectorize, Workers AI, KV, and Access for up to 50 users). Check current limits for your account.
+- **For you:** an approval queue (or auto mode), undoable imports, near-duplicate and conflict detection, secret rejection, full backup/restore (portable between Cloudflare and local), and revocable per-app OAuth 2.1 connections.
+- **Automatic organization:** hybrid semantic + keyword search judged by Workers AI (Clef) or a local reranker/LLM, with background area labeling, living area summaries, cross-area entity tags, and safe repeat merging.
+- **Cost:** personal cloud use fits within Cloudflare's free tiers (Workers, SQLite Durable Objects, Vectorize, Workers AI, KV, and Access for up to 50 users), or run it completely free and offline on your own machine.
 
-Originally inspired by [Notion's agent memory setup](https://developers.notion.com/prompts/setup), but I wanted something I fully owned and could shape around how I work and think—so I built it as a self-hosted vault on my own Cloudflare account. For deep internals (models, recall scoring, skills, areas, thresholds, background jobs, and the full HTTP API), see [ARCHITECTURE.md](ARCHITECTURE.md).
+Originally inspired by [Notion's agent memory setup](https://developers.notion.com/prompts/setup), built as a self-hosted vault you fully own and can run on Cloudflare or locally. For deep internals (models, recall scoring, local backends, skills, areas, thresholds, background jobs, and the full HTTP API), see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ![Frank dashboard — Inbox showing pending memory and skill approvals](assets/dashboard-inbox.png)
 
@@ -24,6 +24,10 @@ Originally inspired by [Notion's agent memory setup](https://developers.notion.c
 </details>
 
 ## Setup
+
+Choose either **Cloudflare** (accessible from anywhere, including web apps like ChatGPT and claude.ai) or **[100% local mode](#option-b-100-local-mode-no-cloudflare-account)** (offline on your own machine, or private across your devices via Tailscale Serve).
+
+### Option A: Cloudflare (recommended for cloud + local agents)
 
 Requires Node.js, a Cloudflare account (free tier is enough for personal use), and a domain on Cloudflare for Cloudflare Access sign-in. Clone the repo and deploy it to your own Cloudflare account:
 
@@ -85,16 +89,45 @@ FM_URL=https://memory.example.com scripts/doctor.sh
 
 `wrangler.jsonc` disables `workers.dev` and preview URLs by default so all traffic goes through your Access-protected custom domain.
 
-### Local dev
+### Option B: 100% local mode (no Cloudflare account)
+
+Requires Node.js and a local OpenAI-compatible model server (Ollama, LM Studio, `llama-server`, vLLM, etc.). Uses SQLite cosine vector search instead of Vectorize, persists state locally under `.wrangler/state-local`, and leaves production `wrangler.jsonc` untouched.
 
 ```bash
-# Copy the example file and set DEV_OWNER_EMAIL to your email
+git clone https://github.com/nmorton13/frank.git
+cd frank
+npm install
 cp .dev.vars.example .dev.vars
-# Starts on http://localhost:8787, signed in as DEV_OWNER_EMAIL
-npm run dev
+
+# Example with Ollama (any OpenAI-compatible server works)
+ollama pull qwen3-embedding:0.6b
+ollama pull qwen3:8b
 ```
 
-`DEV_OWNER_EMAIL` only applies to `localhost`/`127.0.0.1` and is ignored when `PUBLIC_URL` names a real domain (never set it as a Worker secret). Vectorize isn't supported locally, so local recall runs keyword-only unless you set `"remote": true` on the `vectorize` binding.
+Edit `.dev.vars` to set your local email and model endpoint:
+
+```env
+DEV_OWNER_EMAIL=you@example.com
+VECTOR_BACKEND=sqlite
+AI_BASE_URL=http://127.0.0.1:11434/v1
+EMBED_MODEL=qwen3-embedding:0.6b
+CHAT_MODEL=qwen3:8b
+# Optional: disable thinking tokens on reasoning models for short classification calls
+AI_REASONING_EFFORT=none
+# Optional: allow localhost MCP clients to connect without OAuth (omit to use local OAuth 2.1)
+LOCAL_MCP_NO_AUTH=1
+```
+
+Start local Frank on `http://localhost:8787`:
+
+```bash
+npm run dev:local
+```
+
+- **Mix & match servers:** Override `EMBED_BASE_URL`, `CHAT_BASE_URL`, `QUALITY_BASE_URL`, `MERGE_BASE_URL`, or `JUDGE_BASE_URL` (and matching `*_MODEL` vars) independently if you run different models on different ports. See [.dev.vars.example](.dev.vars.example).
+- **Fast local reranker (~500 ms recall):** Run a small cross-encoder like `bge-reranker-v2-m3` with `llama-server --reranking` and set `JUDGE_BACKEND=reranker`, `JUDGE_BASE_URL=http://127.0.0.1:8081/v1`, `JUDGE_MODEL=bge-reranker-v2-m3`. (Or use `JUDGE_BACKEND=llm` for chat-model judging, or `off` for pure hybrid cosine + BM25.)
+- **Private Tailscale access (`tailscale serve`):** To reach local Frank over HTTPS from your phone or other Tailscale devices (including full local OAuth 2.1), set `DEV_ALLOWED_HOSTS`, `MCP_ALLOWED_HOSTNAMES`, and `PUBLIC_URL` in `.dev.vars` to your `.ts.net` hostname and run `tailscale serve --bg http://127.0.0.1:8787`.
+- **Standard Wrangler dev (against Cloudflare config):** Run `npm run dev` with `DEV_OWNER_EMAIL` in `.dev.vars`. `DEV_OWNER_EMAIL` and `LOCAL_MCP_NO_AUTH` only apply to `localhost`/`127.0.0.1` (and any hostname explicitly listed in `DEV_ALLOWED_HOSTS`) and are ignored when `PUBLIC_URL` names a public domain.
 
 ## Installing & connecting your agents
 
@@ -126,14 +159,14 @@ Accepts markdown/plain text in `text` (split on `---`, blank lines, or bullets) 
 
 - **Approval mode:** `review` (default) queues agent writes as `proposed` in your **Inbox**; `auto` stores writes as `active` immediately (`propose_memory` and `propose_skill` still queue for review). Secret-looking content is rejected in both modes.
 - **Skills:** manage reusable `SKILL.md` workflows in the **Skills** tab (paste directly or import/re-fetch from a GitHub or HTTPS URL). Enabled skills appear at the top of `get_operating_guide`, load on demand via `get_skill(slug)`, and expose slash-command MCP Prompts. Agent-proposed skills (`propose_skill`) always wait in your **Inbox** for approval, even in `auto` mode.
-- **Backup & restore:** **Download backup** (`GET /api/backup`, or `?embeddings=0` for a smaller file) saves the complete vault as one JSON file. **Restore from file** (`POST /api/restore`, `?replace=1` to overwrite a non-empty vault) restores everything in one transaction and rebuilds Vectorize in the background (reconnect OAuth apps afterward since grants live in KV).
+- **Backup & restore:** **Download backup** (`GET /api/backup`, or `?embeddings=0` for a smaller file) saves the complete vault as one JSON file, stamped with the active embedding model. **Restore from file** (`POST /api/restore`, `?replace=1` to overwrite a non-empty vault) restores everything in one transaction and rebuilds the search index (Vectorize or SQLite) in the background—automatically re-embedding if you move a backup between Cloudflare and a local model (reconnect OAuth apps afterward since grants live in KV).
 - **Local off-Cloudflare backups:** run `scripts/backup.sh` with an Access service token (`FM_URL=… CF_ACCESS_CLIENT_ID=… CF_ACCESS_CLIENT_SECRET=… scripts/backup.sh ~/backups`, optional `FM_INCLUDE_EMBEDDINGS=0`), and pair it with `scripts/prune-backups.sh ~/backups 30` in a local cron or `launchd` job.
 
 ## Scripts
 
 Shell scripts (`backup.sh`, `prune-backups.sh`, `claude-session-hook.sh`) also use `python3` (and `curl` for `backup.sh`/`doctor.sh`).
 
-- `npm run dev` / `npm run deploy` / `npm run deploy:dry` — local dev and Cloudflare Workers deploy
+- `npm run dev` / `npm run dev:local` / `npm run deploy` / `npm run deploy:dry` — Wrangler dev, 100% local mode (`wrangler.local-only.jsonc`), and Cloudflare Workers deploy
 - `npm run typecheck` / `npm test` / `npm run test:stress` / `npm run doctor` — typecheck, unit/integration suite, ~840-memory stress test, and local/live doctor checks
 - `scripts/fm.mjs` — zero-dep `--json` CLI for `recall`, `remember`, `session -`, and `doctor` (uses `FM_URL` + Access service token)
 - `scripts/claude-session-hook.sh` — optional async, fail-open Claude Code `SessionEnd` hook piping stripped transcripts to `fm session -`

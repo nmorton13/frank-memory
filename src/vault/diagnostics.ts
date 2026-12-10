@@ -13,6 +13,7 @@ export const ELIGIBLE_AREA_SQL = `(SELECT COUNT(*) FROM memories m WHERE m.area 
 
 export interface DiagnosticsDeps {
   sql: SqlStorage;
+  backend?: { vector: "sqlite" | "vectorize"; ai: "local" | "cloudflare" | "none"; judge: "clef" | "llm" | "reranker" | "off" };
   getSettings: () => Promise<{
     counts: Record<string, number>;
     conflicts: number;
@@ -38,6 +39,7 @@ export async function healthStatus(deps: DiagnosticsDeps) {
   const ok = s.index.failing === 0;
   return {
     ok,
+    ...(deps.backend ? { backend: deps.backend } : {}),
     counts: s.counts,
     conflicts: s.conflicts,
     flagged: s.flagged,
@@ -66,6 +68,7 @@ export async function doctorVault(deps: DiagnosticsDeps) {
     && session_digest_jobs.stuck === 0 && embedding_drift === 0;
   return {
     ok,
+    ...(deps.backend ? { backend: deps.backend } : {}),
     checked_at: now(),
     index: s.index,
     area_jobs,
