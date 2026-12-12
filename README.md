@@ -12,6 +12,14 @@ You own it: run it **in your own Cloudflare account** behind Cloudflare Access, 
 
 Originally inspired by [Notion's agent memory setup](https://developers.notion.com/prompts/setup), built as a self-hosted vault you fully own and can run on Cloudflare or locally. For deep internals (models, recall scoring, local backends, skills, areas, thresholds, background jobs, and the full HTTP API), see [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## Agent prompt
+
+```text
+Help me install and configure Frank from https://github.com/nmorton13/frank.
+Walk me through choosing between local and Cloudflare deployment,
+configure my AI clients, and verify that memory works across them.
+```
+
 ![Frank dashboard — Inbox showing pending memory and skill approvals](assets/dashboard-inbox.png)
 
 <details>
